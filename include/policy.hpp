@@ -1,9 +1,5 @@
 #pragma once
-
 namespace aegis {
-
-// Installs the seccomp filter on the calling process. It cannot be removed.
-// Returns 0 on success or a negative errno value on failure.
+// Default-deny seccomp filter. Irreversible. Returns 0 or a negative errno.
 int apply_policy();
-
-}  // namespace aegis
+}
