@@ -1,14 +1,46 @@
-// Test helper: simulates a kernel without namespaces or Landlock.
+// Test helper: runs a program with selected kernel features made unavailable.
+// Usage: deny_features <mode> <program> [args...]
 #include <seccomp.h>
+#include <sched.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 #include <cerrno>
+#include <string_view>
 
 int main(int argc, char** argv) {
-    if (argc < 2) return 2;
+    if (argc < 3) return 2;
+    const std::string_view mode = argv[1];
     scmp_filter_ctx ctx = seccomp_init(SCMP_ACT_ALLOW);
-    if (!ctx || seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(unshare), 0) ||
-        seccomp_rule_add(ctx, SCMP_ACT_ERRNO(ENOSYS), SCMP_SYS(landlock_create_ruleset), 0) ||
-        seccomp_load(ctx)) return 2;
-    execv(argv[1], argv + 1);
+    if (!ctx) return 2;
+    auto landlock = [&] {
+        return seccomp_rule_add(ctx, SCMP_ACT_ERRNO(ENOSYS), SCMP_SYS(landlock_create_ruleset), 0);
+    };
+    auto unshare_of = [&](int flag, int error) {  // error 0 = fake success
+        return seccomp_rule_add(ctx, SCMP_ACT_ERRNO(error), SCMP_SYS(unshare), 1,
+                                SCMP_A0(SCMP_CMP_MASKED_EQ, static_cast<scmp_datum_t>(flag),
+                                        static_cast<scmp_datum_t>(flag)));
+    };
+    int rc = -1;
+    if (mode == "all")
+        rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(unshare), 0) | landlock();
+    else if (mode == "landlock") rc = landlock();
+    else if (mode == "pidns") rc = unshare_of(CLONE_NEWPID, EPERM);
+    else if (mode == "netns") rc = unshare_of(CLONE_NEWNET, EPERM);
+    else if (mode == "netns-fake") rc = unshare_of(CLONE_NEWNET, 0);
+    else if (mode == "userns") {
+        if (getuid() == 0) return 3;  // root needs no user namespace: skip
+        rc = unshare_of(CLONE_NEWUSER, EPERM);
+    } else if (mode == "pidfd") {
+        rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(ENOSYS), SCMP_SYS(pidfd_open), 0);
+    } else if (mode == "pdeathsig") {
+        rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(prctl), 1,
+                              SCMP_A0(SCMP_CMP_EQ, PR_SET_PDEATHSIG));
+    } else if (mode == "seccomp-fake") {  // filter loading "succeeds" but does nothing
+        rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(0), SCMP_SYS(seccomp), 0) |
+             seccomp_rule_add(ctx, SCMP_ACT_ERRNO(0), SCMP_SYS(prctl), 1,
+                              SCMP_A0(SCMP_CMP_EQ, PR_SET_SECCOMP));
+    }
+    if (rc || seccomp_load(ctx)) return 2;
+    execv(argv[2], argv + 2);
     return 2;
 }

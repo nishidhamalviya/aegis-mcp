@@ -1,6 +1,8 @@
 #include "namespaces.hpp"
 #include "report.hpp"
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <sched.h>
 #include <unistd.h>
 #include <cerrno>
@@ -33,6 +35,20 @@ bool enter(int flag, const char* name) {
     return ok;
 }
 }  // namespace
+
+std::string net_identity() { return ns_id("net"); }
+
+bool network_isolated(const std::string& original) {
+    const std::string now = net_identity();
+    if (original.empty() || now.empty() || now == original) return false;
+    // Not "only lo": some kernels create idle tunnel devices in new namespaces.
+    ifaddrs* list = nullptr;
+    if (getifaddrs(&list)) return false;
+    bool up = false;
+    for (const ifaddrs* i = list; i; i = i->ifa_next) up |= (i->ifa_flags & IFF_UP) != 0;
+    freeifaddrs(list);
+    return !up;
+}
 
 Namespaces isolate() {
     Namespaces ns;

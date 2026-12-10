@@ -1,15 +1,19 @@
 #include "filesystem.hpp"
 #include "limits.hpp"
 #include "namespaces.hpp"
+#include "parent_death.hpp"
 #include "policy.hpp"
 #include "report.hpp"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sched.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <csignal>
 #include <cstdio>
@@ -29,21 +33,80 @@ bool blocked(const char* name, long result) {
     return ok;
 }
 
-int worker(const char* dir, bool pid_ns, bool best_effort, bool burn) {
-    if (prctl(PR_SET_PDEATHSIG, SIGKILL)) return 2;
+// A descriptor for the calling process, for its child to watch. -1 on failure.
+int pidfd_self() { return static_cast<int>(syscall(__NR_pidfd_open, getpid(), 0)); }
+
+// Mandatory in every mode: the caller must die when its parent does.
+bool bound_to_parent(int parent_pidfd, const char* who) {
+    if (aegis::die_with_parent(parent_pidfd)) return true;
+    say(std::string("[lifecycle] REJECTED: cannot bind ") + who + " to its parent\n");
+    return false;
+}
+
+// Landlock does not apply to descriptors opened before it, and sockets keep their
+// original network namespace. So stdout/stderr are limited to an allowlist:
+// pipes, pseudo-terminals, virtual consoles and /dev/null. Any error rejects.
+bool safe_stream(int fd) {
+    struct stat st{};
+    if (fstat(fd, &st)) return false;
+    if (S_ISFIFO(st.st_mode)) return true;
+    if (!S_ISCHR(st.st_mode)) return false;  // files, sockets, block devices, ...
+    const unsigned ma = major(st.st_rdev), mi = minor(st.st_rdev);
+    if (ma == 1 && mi == 3) return true;  // /dev/null
+    const bool pts = ma >= 136 && ma <= 143;
+    const bool console = ma == 4 && mi >= 1 && mi <= 63;  // 64 and up are serial ports
+    return (pts || console) && isatty(fd) == 1;
+}
+
+bool null_stdin() {
+    const int fd = open("/dev/null", O_RDONLY);
+    if (fd < 0) return false;
+    if (fd == STDIN_FILENO) return true;
+    const bool ok = dup2(fd, STDIN_FILENO) == STDIN_FILENO;
+    close(fd);
+    return ok;
+}
+
+// Confirms that nothing above stderr is open.
+bool only_std_fds() {
+    DIR* d = opendir("/proc/self/fd");
+    if (!d) return false;
+    bool ok = true;
+    errno = 0;
+    while (const dirent* e = readdir(d)) {
+        const int fd = e->d_name[0] == '.' ? 0 : std::atoi(e->d_name);
+        if (fd > STDERR_FILENO && fd != dirfd(d)) ok = false;
+    }
+    if (errno) ok = false;
+    closedir(d);
+    return ok;
+}
+
+int worker(const char* dir, const std::string& host_net, int parent_pidfd, bool pid_ns, bool best_effort, bool burn) {
+    if (!bound_to_parent(parent_pidfd, "worker")) return 2;
+    say("[lifecycle] ACTIVE: worker dies with supervisor\n");
     if (pid_ns) {
         if (getpid() != 1) return 2;
         say("[ns] pid ACTIVE (verified)\n");
     }
-    // Drop inherited descriptors, then keep a valid fd 3 for the write test.
+    // Drop every inherited descriptor and confirm it.
     if (syscall(__NR_close_range, 3U, ~0U, 0)) return 2;  // all of them, even above 1023
+    if (!only_std_fds()) { say("[fd] REJECTED: descriptors above 2 still open\n"); return 2; }
+    say("[fd] ACTIVE (verified): inherited descriptors closed, stdin is /dev/null\n");
+    // Compared with the identity captured before any isolation.
+    if (!aegis::network_isolated(host_net)) {
+        say("[net] REJECTED: worker is not network-isolated\n");
+        return 3;
+    }
+    say("[net] ACTIVE (verified in worker)\n");
 
     if (const int rc = aegis::restrict_filesystem(dir); rc == 0) {
         say("[fs] landlock ACTIVE (verified)\n");
     } else {
         say(std::string("[fs] landlock UNAVAILABLE: ") + std::strerror(-rc) + "\n");
-        if (!best_effort) return 3;
+        if (!best_effort) { say("[fs] REJECTED: strict mode requires Landlock\n"); return 3; }
     }
+    // A valid fd 3 (a copy of stdout) so the blocked-write probe is meaningful.
     if (dup2(STDOUT_FILENO, 3) != 3) return 2;
     if (!aegis::apply_limits()) { say("[limits] FAILED\n"); return 2; }
     say("[limits] ACTIVE (verified)\n");
@@ -52,6 +115,15 @@ int worker(const char* dir, bool pid_ns, bool best_effort, bool burn) {
         return 2;
     }
 
+    // Mandatory self-check before any workload: a direct syscall must be refused.
+    errno = 0;
+    if (syscall(SYS_getppid) != -1 || errno != EPERM) {
+        say("[seccomp] REJECTED: UNVERIFIED, getppid was not refused\n");
+        return 2;
+    }
+    say("[seccomp] ACTIVE (verified)\n");
+
+    // Workload.
     bool ok = true;
     ok &= blocked("getppid", syscall(SYS_getppid));
     ok &= blocked("openat", syscall(SYS_openat, AT_FDCWD, "/", O_RDONLY));
@@ -82,12 +154,33 @@ int wait_for(pid_t pid) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : 2;
 }
 
-int supervisor(const char* dir, bool best_effort, bool burn) {
+int supervisor(const char* dir, const std::string& host_net, int top_pidfd, bool best_effort, bool burn) {
+    if (!bound_to_parent(top_pidfd, "supervisor")) return 2;
+    const bool root = getuid() == 0;  // read before entering a user namespace
     const aegis::Namespaces ns = aegis::isolate();
-    if (!(ns.user && ns.mount && ns.net && ns.pid) && !best_effort) return 3;
+    // Non-root needs its own user namespace (created and ID-mapped) in every mode.
+    if (!root && !ns.user) {
+        say("[ns] REJECTED: non-root user namespace unavailable; no worker started\n");
+        return 3;
+    }
+    // Mandatory in every mode: without it no worker is ever created.
+    if (!ns.net) {
+        say("[net] REJECTED: network isolation unavailable; no worker started\n");
+        return 3;
+    }
+    if (!(ns.user && ns.mount && ns.pid) && !best_effort) {
+        say("[ns] REJECTED: strict mode requires every namespace\n");
+        return 3;
+    }
+    // Re-arm: namespace and credential changes can clear a parent-death signal.
+    if (!bound_to_parent(top_pidfd, "supervisor")) return 2;
+    say("[lifecycle] ACTIVE: supervisor dies with the top-level process\n");
+    // Lets the worker detect that we died before it armed its death signal.
+    const int self = pidfd_self();
+    if (self < 0) { say("[lifecycle] REJECTED: pidfd unavailable\n"); return 2; }
     const pid_t pid = fork();
     if (pid < 0) return 2;
-    if (pid == 0) _exit(worker(dir, ns.pid, best_effort, burn));
+    if (pid == 0) _exit(worker(dir, host_net, self, ns.pid, best_effort, burn));
     return wait_for(pid);
 }
 }  // namespace
@@ -99,6 +192,18 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--cpu-burn")) burn = true;
         else { say("usage: sandbox [--best-effort] [--cpu-burn]\n"); return 2; }
     }
+    // Check the standard streams before writing to them.
+    if (!safe_stream(STDOUT_FILENO) || !safe_stream(STDERR_FILENO)) {
+        constexpr char msg[] = "[io] REJECTED: stdout and stderr must be a pipe, a terminal or /dev/null\n";
+        if (safe_stream(STDERR_FILENO) && write(STDERR_FILENO, msg, sizeof msg - 1) < 0) return 3;
+        return 3;
+    }
+    if (!null_stdin()) return 2;
+    const std::string host_net = aegis::net_identity();  // before any isolation
+    if (host_net.empty()) {
+        say("[net] REJECTED: cannot read the original network namespace\n");
+        return 3;
+    }
     char dir[] = "/tmp/aegis-XXXXXX";
     if (!mkdtemp(dir)) return 2;
     const std::string file = std::string(dir) + "/ok";
@@ -106,9 +211,15 @@ int main(int argc, char** argv) {
     int code = 2;
     if (fd >= 0) {
         close(fd);
-        const pid_t pid = fork();
-        if (pid == 0) _exit(supervisor(dir, best_effort, burn));
-        if (pid > 0) code = wait_for(pid);
+        const int self = pidfd_self();
+        if (self < 0) {
+            say("[lifecycle] REJECTED: pidfd unavailable\n");
+        } else {
+            const pid_t pid = fork();
+            if (pid == 0) _exit(supervisor(dir, host_net, self, best_effort, burn));
+            if (pid > 0) code = wait_for(pid);
+            close(self);
+        }
     }
     unlink(file.c_str());
     rmdir(dir);

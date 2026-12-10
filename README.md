@@ -1,4 +1,23 @@
-# Aegis sandbox, Milestone 2
+# Aegis sandbox, Milestone 3 (part 1)
+
+## Modes
+| Protection | Strict | --best-effort |
+|---|---|---|
+| network namespace, seccomp, rlimits, descriptor cleanup | mandatory | mandatory |
+| user namespace | mandatory | mandatory for non-root (networking depends on it) |
+| Landlock, mount and PID namespaces | mandatory | optional, reported |
+
+The supervisor and worker are killed when their parent dies (parent-death signal
+plus pidfd check), in every mode. If either cannot be set up, nothing runs. A killed
+top-level process cannot remove its /tmp/aegis-* directory.
+
+stdin is /dev/null. stdout and stderr must each be a pipe, a pseudo-terminal, a
+virtual console or /dev/null. Regular files, all sockets (including Unix sockets),
+serial ports and other devices are rejected with exit 3. To log to a file, pipe:
+`set -o pipefail; ./sandbox 2>&1 | tee run.log`. Programs that give children
+sockets as stdio (Node.js does) need a pipe relay.
+
+Whatever reads a pipe or terminal can still forward the output elsewhere.
 
 ## Layers
 - seccomp: default EPERM; allows write (fd 1, 2), getpid, exit_group.
@@ -16,14 +35,22 @@
 - Landlock does not control every operation (e.g. stat, chmod; truncate before ABI 3).
   seccomp blocks those here, so revisit this when widening the allowlist.
 - seccomp does not stop kernel bugs. This is a learning sandbox, not an audited one.
-- --best-effort runs with layers missing and must not be used for untrusted code.
+- --best-effort runs with optional layers missing and must not be used for untrusted code.
 
 ## Test coverage
 - strict: all layers active (skipped if one is unavailable).
 - seccomp: blocked and allowed syscalls.
 - cpu_limit_pidns: SIGKILL, at least 900 ms CPU, PID namespace active (skipped without one).
-- cpu_limit_no_pidns: the same with namespaces and Landlock simulated as unavailable.
+- cpu_limit_no_pidns: the same with only the PID namespace simulated as unavailable.
 - fails_closed: strict mode exits 3 when layers are unavailable.
-- degraded: --best-effort reports the missing layers and continues.
+- degraded: --best-effort continues without Landlock, network isolation still active.
+- net_fail_*, net_fake_*: namespace creation fails, or reports success but does nothing.
+- userns_fail_best_effort (skipped as root), strict_no_landlock, seccomp_unverified.
+- stdio_and_fds: accepted and rejected output types, and sockets above fd 2.
+- net_check: the worker's network check on its own.
+- parent_death: a worker whose parent already died refuses to continue, with and
+  without a PID namespace. It tests the helper, not the whole sandbox.
+- lifecycle_*: kills the top-level process or supervisor of a running sandbox.
+- pidfd_unavailable, pdeathsig_unavailable: setup fails closed.
 Probed: getppid, openat, socket, dup, write to fd 3, clone.
 Not tested: network traffic, NPROC, NOFILE, FSIZE, partial namespace failure, other architectures.
