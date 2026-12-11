@@ -1,3 +1,4 @@
+#include "config.hpp"
 #include "filesystem.hpp"
 #include "limits.hpp"
 #include "namespaces.hpp"
@@ -20,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 // Exit codes: 0 ok, 1 check failed, 2 setup error, 3 isolation unavailable, 128+N signal.
 namespace {
@@ -89,7 +91,7 @@ bool only_std_fds() {
     return ok;
 }
 
-int worker(const char* dir, const std::string& host_net,
+int worker(const char* dir, const aegis::Policy& policy, const std::string& host_net,
            const std::string& host_pid, int parent_pidfd, bool pid_ns, bool best_effort, bool burn) {
     if (!bound_to_parent(parent_pidfd, "worker")) return 2;
     say("[lifecycle] ACTIVE: worker dies with supervisor\n");
@@ -116,16 +118,34 @@ int worker(const char* dir, const std::string& host_net,
     }
     say("[net] ACTIVE (verified in worker)\n");
 
-    if (const int rc = aegis::restrict_filesystem(dir); rc == 0) {
+    // A policy's directories replace the temporary one, whose file must then be denied.
+    std::vector<std::string> applied;
+    const int fs = policy.read_only
+        ? aegis::restrict_filesystem(*policy.read_only, (std::string(dir) + "/ok").c_str(), &applied)
+        : aegis::restrict_filesystem(dir);
+    if (fs == 0) {
         say("[fs] landlock ACTIVE (verified)\n");
+        for (const std::string& path : applied)
+            say("[fs] allowed read-only: " + aegis::printable(path) + "\n");
     } else {
-        say(std::string("[fs] landlock UNAVAILABLE: ") + std::strerror(-rc) + "\n");
+        // With a policy, only a kernel without Landlock counts as unavailable.
+        const bool failed = policy.read_only && fs != -ENOSYS && fs != -EOPNOTSUPP;
+        say(std::string("[fs] landlock ") + (failed ? "FAILED: " : "UNAVAILABLE: ") +
+            std::strerror(-fs) + "\n");
+        if (policy.read_only) {  // a requested policy is never dropped, in any mode
+            say("[fs] REJECTED: the policy's directories cannot be enforced\n");
+            return 3;
+        }
         if (!best_effort) { say("[fs] REJECTED: strict mode requires Landlock\n"); return 3; }
     }
     // A valid fd 3 (a copy of stdout) so the blocked-write probe is meaningful.
     if (dup2(STDOUT_FILENO, 3) != 3) return 2;
-    if (!aegis::apply_limits()) { say("[limits] FAILED\n"); return 2; }
-    say("[limits] ACTIVE (verified)\n");
+    std::string limits;
+    if (!aegis::apply_limits(policy.limits, limits)) {
+        say("[limits] FAILED: " + limits + "\n");
+        return 2;
+    }
+    say("[limits] ACTIVE (verified): " + limits + "\n");
     if (const int rc = aegis::apply_policy(); rc < 0) {
         say("[seccomp] FAILED to load\n");
         return 2;
@@ -175,7 +195,7 @@ int wait_for(pid_t pid) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : 2;
 }
 
-int supervisor(const char* dir, const std::string& host_net,
+int supervisor(const char* dir, const aegis::Policy& policy, const std::string& host_net,
                const std::string& host_pid, int top_pidfd, bool best_effort, bool burn) {
     if (!bound_to_parent(top_pidfd, "supervisor")) return 2;
     const bool root = getuid() == 0;  // read before entering a user namespace
@@ -214,17 +234,19 @@ int supervisor(const char* dir, const std::string& host_net,
     if (self < 0) { say("[lifecycle] REJECTED: pidfd unavailable\n"); return 2; }
     const pid_t pid = fork();
     if (pid < 0) return 2;
-    if (pid == 0) _exit(worker(dir, host_net, host_pid, self, ns.pid, best_effort, burn));
+    if (pid == 0) _exit(worker(dir, policy, host_net, host_pid, self, ns.pid, best_effort, burn));
     return wait_for(pid);
 }
 }  // namespace
 
 int main(int argc, char** argv) {
     bool best_effort = false, burn = false;
+    const char* config = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--best-effort")) best_effort = true;
         else if (!std::strcmp(argv[i], "--cpu-burn")) burn = true;
-        else { say("usage: sandbox [--best-effort] [--cpu-burn]\n"); return 2; }
+        else if (!std::strcmp(argv[i], "--config") && !config && i + 1 < argc) config = argv[++i];
+        else { say("usage: sandbox [--best-effort] [--cpu-burn] [--config FILE]\n"); return 2; }
     }
     // Check the standard streams before writing to them.
     if (!safe_stream(STDOUT_FILENO) || !safe_stream(STDERR_FILENO)) {
@@ -233,6 +255,16 @@ int main(int argc, char** argv) {
         return 3;
     }
     if (!null_stdin()) return 2;
+    // Validated in full before any process is created or any isolation applied.
+    aegis::Policy policy;
+    if (config) {
+        std::string error;
+        if (!aegis::load_policy(config, policy, error)) {
+            say("[config] REJECTED: " + error + "\n");
+            return 2;
+        }
+        say("[config] LOADED: policy validated\n");
+    }
     const std::string host_net = aegis::net_identity();  // before any isolation
     if (host_net.empty()) {
         say("[net] REJECTED: cannot read the original network namespace\n");
@@ -255,7 +287,7 @@ int main(int argc, char** argv) {
             say("[lifecycle] REJECTED: pidfd unavailable\n");
         } else {
             const pid_t pid = fork();
-            if (pid == 0) _exit(supervisor(dir, host_net, host_pid, self, best_effort, burn));
+            if (pid == 0) _exit(supervisor(dir, policy, host_net, host_pid, self, best_effort, burn));
             if (pid > 0) code = wait_for(pid);
             close(self);
         }

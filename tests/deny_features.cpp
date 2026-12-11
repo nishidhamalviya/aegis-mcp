@@ -60,6 +60,8 @@ int main(int argc, char** argv) {
     } else if (mode == "stdin-fake") {  // redirecting stdin "succeeds" but does nothing
         rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(0), SCMP_SYS(dup2), 1,
                               SCMP_A1(SCMP_CMP_EQ, STDIN_FILENO));
+    } else if (mode == "openat2") {  // symlink-free directory opening unavailable
+        rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(ENOSYS), SCMP_SYS(openat2), 0);
     } else if (mode == "seccomp-fake") {  // filter loading "succeeds" but does nothing
         rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(0), SCMP_SYS(seccomp), 0) |
              seccomp_rule_add(ctx, SCMP_ACT_ERRNO(0), SCMP_SYS(prctl), 1,

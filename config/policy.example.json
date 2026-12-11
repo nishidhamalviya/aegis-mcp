@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "network": "none",
+  "filesystem": {
+    "read_only": ["/home/you/aegis-data"]
+  },
+  "limits": {
+    "cpu_seconds": 1,
+    "memory_mb": 256,
+    "max_processes": 32,
+    "max_file_size_kb": 1024,
+    "max_open_files": 16
+  }
+}

@@ -28,6 +28,70 @@ Mandatory in every mode. Nothing runs unless all of these hold:
    no descriptor above 2 is open.
 5. seccomp refuses a direct getppid and socket call.
 
+## Build
+    sudo apt install g++ cmake pkg-config python3 libseccomp-dev nlohmann-json3-dev
+    cmake -S . -B build && cmake --build build
+    ctest --test-dir build --output-on-failure
+
+Run the tests as a normal user. Skipped tests are not passes: read CTest's list.
+
+## Policy file
+    mkdir -p ~/aegis-data
+    cp config/policy.example.json policy.json   # set read_only to your directory
+    chmod 644 policy.json
+    ./build/sandbox --config policy.json
+
+    {
+      "version": 1,
+      "network": "none",
+      "filesystem": { "read_only": ["/home/you/aegis-data"] },
+      "limits": { "cpu_seconds": 1, "memory_mb": 256, "max_processes": 32,
+                  "max_file_size_kb": 1024, "max_open_files": 16 }
+    }
+
+| Key | Allowed | Default |
+|---|---|---|
+| version | 1 (required) | |
+| network | "none" only | "none" |
+| filesystem.read_only | up to 16 directories | a temporary directory |
+| limits.cpu_seconds | 1-60 | 1 |
+| limits.memory_mb | 64-2048 (address space) | 256 |
+| limits.max_processes | 1-256, not as root | 32 |
+| limits.max_file_size_kb | 1-102400 | 1024 |
+| limits.max_open_files | 4-256 | 16 |
+
+The ceilings let a policy loosen the defaults, within bounds.
+
+**Rejected (exit 2, before any process or namespace is created):** malformed JSON,
+comments, NUL bytes, duplicate or unknown keys, non-integers, out-of-range values and
+files over 64 KiB. The file must be a regular file (not a symlink), owned by you or
+root, not group- or world-writable, and outside every allowed directory. Files under
+/mnt/c in WSL often look world-writable and are rejected.
+
+**Directories** must be absolute, canonical (no `.`, `..`, `//` or trailing slash),
+free of symlinks, owned by you, and not hidden. `/`, system paths, `/home`, `/tmp`,
+`/mnt`, `/opt` and any directory containing your home directory are refused.
+
+**Nothing requested is dropped.** A `filesystem` key makes Landlock mandatory, even
+with --best-effort (exit 3). A listed limit above the inherited hard limit fails
+(exit 2) instead of being lowered. Unlisted limits keep the defaults, lowered to the
+hard limit if needed.
+
+## Policy limitations
+- Directories can only be read. There is no write access.
+- The built-in probes cannot use them: seccomp blocks openat. The Landlock rules are
+  applied and tested, but no real tool benefits until execve support exists.
+- Everything beneath an allowed directory is readable, including hidden files and
+  anything mounted there.
+- Landlock does not hide names or metadata (stat) outside the allowed directories.
+- max_processes is RLIMIT_NPROC: it is not enforced for root (such a run is rejected), and on kernels before
+  5.14 it counts all your processes, not only the sandbox's. It is not a cgroup.
+- memory_mb limits each process's address space, not total or resident memory.
+- cpu_seconds is CPU time per process. There is no wall-clock timeout.
+- Syscalls and namespaces are not configurable. Core dumps are always off.
+- Parent directories of the policy file and of allowed directories are not checked
+  for ownership or write permission.
+
 ## Namespace setup
 Rejected in every mode (root too): incomplete UID/GID mapping, a new mount
 namespace whose mounts cannot be made recursively private, or a user or mount
@@ -38,15 +102,15 @@ namespace must be PID 1 and differ from the original namespace.
 ## Layers
 - seccomp: default EPERM; allows write (fd 1, 2), getpid, exit_group.
 - namespaces: user, mount, PID, network. Needs no root.
-- Landlock: read-only access to one temporary directory.
+- Landlock: read-only access to one temporary directory, or to the policy's directories.
 - rlimits: CPU, address space, processes, open files, file size, core.
-  CPU is 1 s with soft == hard: SIGKILL (exit 137) with or without a PID namespace.
+  CPU defaults to 1 s with soft == hard: SIGKILL (exit 137) with or without a PID namespace.
   This counts CPU time only, so a sleeping or blocked process is not stopped.
 
 ## Limitations
 - Runs built-in probes only. It cannot exec real tools: execve is not allowed.
 - Mount namespace alone hides nothing: no pivot_root, and /proc is not remounted.
-- RLIMIT_NPROC counts per user and is not a reliable per-sandbox cap. Use cgroups v2 for that.
+- RLIMIT_NPROC is not a reliable per-sandbox cap (see Policy limitations). Use cgroups v2.
 - No wall-clock timeout and no cgroups.
 - Landlock does not control every operation (e.g. stat, chmod; truncate before ABI 3).
   seccomp blocks those here, so revisit this when widening the allowlist.
@@ -77,5 +141,11 @@ namespace must be PID 1 and differ from the original namespace.
   are unreachable after it.
 - net_access_seccomp: socket, connection, namespace, io_uring and ptrace syscalls are
   refused; x32 socket does not succeed.
+- config_owner_*: foreign-owned policy file; foreign-owned directory (root only).
+- config_parse, config_directories, config_landlock: accepted and rejected policies;
+  allowed, outside, write, symlink-escape and replaced-directory access under Landlock.
+- limit_*: each limit exercised until the kernel refuses.
+- config_run_*: whole runs with a policy, including rejection and isolation failures.
+
 Probed: getppid, openat, socket, dup, write to fd 3, clone.
-Not tested: external network traffic, NPROC, NOFILE, FSIZE, partial namespace failure, other architectures.
+Not tested: external network traffic, partial namespace failure, other architectures.
