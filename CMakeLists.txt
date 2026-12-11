@@ -20,6 +20,9 @@ endforeach()
 add_executable(net_check tests/net_check.cpp src/namespaces.cpp)
 target_include_directories(net_check PRIVATE include)
 target_compile_options(net_check PRIVATE -Wall -Wextra)
+add_executable(ns_check tests/ns_check.cpp src/namespaces.cpp)
+target_include_directories(ns_check PRIVATE include)
+target_compile_options(ns_check PRIVATE -Wall -Wextra)
 add_executable(parent_death tests/parent_death.cpp)
 target_include_directories(parent_death PRIVATE include)
 target_compile_options(parent_death PRIVATE -Wall -Wextra)
@@ -72,3 +75,39 @@ set_tests_properties(strict seccomp cpu_limit_pidns cpu_limit_no_pidns fails_clo
                      net_fail_strict net_fail_best_effort net_fake_strict net_fake_best_effort
                      userns_fail_best_effort strict_no_landlock seccomp_unverified
                      stdio_and_fds net_check parent_death PROPERTIES TIMEOUT 30)
+
+# Namespace setup: PID identity, mount propagation, ID mapping.
+foreach(mode best_effort strict)
+  set(flag "")
+  if(mode STREQUAL "best_effort")
+    set(flag --best-effort)
+  endif()
+  add_test(NAME mount_private_fail_${mode} COMMAND ${check} 3 "[ns] REJECTED: cannot make mounts private"
+           ${deny} mount-private ${app} ${flag})
+  add_test(NAME idmap_fail_${mode} COMMAND ${check} 3 "[ns] REJECTED: UID/GID mapping failed"
+           ${deny} idmap ${app} ${flag})
+  set_tests_properties(mount_private_fail_${mode} idmap_fail_${mode} PROPERTIES TIMEOUT 30)
+endforeach()
+# The worker checks its PID namespace before Landlock, so both modes reach it.
+add_test(NAME pid_fake_best_effort COMMAND ${check} 2 "[ns] REJECTED: pid namespace"
+         ${deny} pidns-fake ${app} --best-effort)
+add_test(NAME pid_fake_strict COMMAND ${check} 2 "[ns] REJECTED: pid namespace" ${deny} pidns-fake ${app})
+set_tests_properties(pid_fake_best_effort pid_fake_strict PROPERTIES TIMEOUT 30)
+foreach(which id-maps mount-private pid-identity read-link put)
+  string(REPLACE "-" "_" name ${which})
+  add_test(NAME ns_${name} COMMAND ns_check ${which})
+  set_tests_properties(ns_${name} PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 30)
+endforeach()
+
+# Unverified namespaces are rejected; genuine creation failure is tolerated.
+foreach(kind userns mntns)
+  add_test(NAME ${kind}_fake_strict COMMAND ${check} 3 "UNVERIFIED+[ns] REJECTED: user or mount"
+           ${deny} ${kind}-fake ${app})
+  add_test(NAME ${kind}_fake_best_effort COMMAND ${check} 3 "UNVERIFIED+[ns] REJECTED: user or mount"
+           ${deny} ${kind}-fake ${app} --best-effort)
+  set_tests_properties(${kind}_fake_strict ${kind}_fake_best_effort PROPERTIES TIMEOUT 30)
+endforeach()
+add_test(NAME mntns_fail_strict COMMAND ${check} 3 "[ns] REJECTED: strict mode" ${deny} mntns ${app})
+add_test(NAME mntns_fail_best_effort COMMAND ${check} 0 "mnt UNAVAILABLE+ALLOWED getpid"
+         ${deny} mntns ${app} --best-effort)
+set_tests_properties(mntns_fail_strict mntns_fail_best_effort PROPERTIES TIMEOUT 30)

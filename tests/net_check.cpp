@@ -22,7 +22,7 @@ static bool bring_loopback_up() {
 }
 
 static int fail(const char* why) {
-    std::printf("FAIL: %s\\n", why);
+    std::printf("FAIL: %s\n", why);
     return 1;
 }
 
