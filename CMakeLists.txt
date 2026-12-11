@@ -111,3 +111,32 @@ add_test(NAME mntns_fail_strict COMMAND ${check} 3 "[ns] REJECTED: strict mode" 
 add_test(NAME mntns_fail_best_effort COMMAND ${check} 0 "mnt UNAVAILABLE+ALLOWED getpid"
          ${deny} mntns ${app} --best-effort)
 set_tests_properties(mntns_fail_strict mntns_fail_best_effort PROPERTIES TIMEOUT 30)
+
+# Each network layer on its own: real connection attempts, then raw syscalls.
+add_executable(net_access tests/net_access.cpp src/namespaces.cpp src/policy.cpp)
+target_include_directories(net_access PRIVATE include)
+target_compile_options(net_access PRIVATE -Wall -Wextra)
+target_link_libraries(net_access PRIVATE PkgConfig::SECCOMP)
+foreach(layer namespace seccomp)
+  add_test(NAME net_access_${layer} COMMAND net_access ${layer})
+  set_tests_properties(net_access_${layer} PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 30)
+endforeach()
+
+# Verification failures at each boundary, in both modes.
+foreach(mode best_effort strict)
+  set(flag "")
+  if(mode STREQUAL "best_effort")
+    set(flag --best-effort)
+  endif()
+  add_test(NAME net_id_unreadable_${mode}
+           COMMAND ${check} 3 "[net] REJECTED: cannot read the original" ${deny} netns-id ${app} ${flag})
+  add_test(NAME stdin_unverified_${mode}
+           COMMAND ${check} 3 "[io] REJECTED: unsafe standard stream"
+           sh -c "exec \"$@\" </dev/zero" sh ${deny} stdin-fake ${app} ${flag})
+  set_tests_properties(net_id_unreadable_${mode} stdin_unverified_${mode} PROPERTIES TIMEOUT 30)
+endforeach()
+# Strict mode on a host without Landlock stops later, so this boundary needs best effort.
+add_test(NAME net_worker_unverified
+         COMMAND ${check} 3 "[net] REJECTED: worker is not network-isolated"
+         ${deny} netns-inspect ${app} --best-effort)
+set_tests_properties(net_worker_unverified PROPERTIES TIMEOUT 30)

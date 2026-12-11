@@ -1,4 +1,4 @@
-# Aegis sandbox, Milestone 3 (part 1)
+# Aegis sandbox, Milestone 3.2
 
 ## Modes
 | Protection | Strict | --best-effort |
@@ -18,6 +18,15 @@ serial ports and other devices are rejected with exit 3. To log to a file, pipe:
 sockets as stdio (Node.js does) need a pipe relay.
 
 Whatever reads a pipe or terminal can still forward the output elsewhere.
+
+## Network isolation
+Mandatory in every mode. Nothing runs unless all of these hold:
+1. The original network namespace identity can be read.
+2. The supervisor creates a new network namespace and confirms its identity changed.
+3. The worker confirms it differs from the original and that no interface is up.
+4. The worker confirms stdin is /dev/null, stdout and stderr are allowed types, and
+   no descriptor above 2 is open.
+5. seccomp refuses a direct getppid and socket call.
 
 ## Namespace setup
 Rejected in every mode (root too): incomplete UID/GID mapping, a new mount
@@ -62,5 +71,11 @@ namespace must be PID 1 and differ from the original namespace.
   without a PID namespace. It tests the helper, not the whole sandbox.
 - lifecycle_*: kills the top-level process or supervisor of a running sandbox.
 - pidfd_unavailable, pdeathsig_unavailable: setup fails closed.
+- net_id_unreadable_*, net_worker_unverified, stdin_unverified_*: a network or stdin
+  check cannot be completed (simulated).
+- net_access_namespace: TCP and abstract Unix listeners reachable before isolation
+  are unreachable after it.
+- net_access_seccomp: socket, connection, namespace, io_uring and ptrace syscalls are
+  refused; x32 socket does not succeed.
 Probed: getppid, openat, socket, dup, write to fd 3, clone.
-Not tested: network traffic, NPROC, NOFILE, FSIZE, partial namespace failure, other architectures.
+Not tested: external network traffic, NPROC, NOFILE, FSIZE, partial namespace failure, other architectures.

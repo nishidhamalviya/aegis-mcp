@@ -5,6 +5,7 @@
 #include <sched.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <cerrno>
 #include <string_view>
@@ -51,6 +52,14 @@ int main(int argc, char** argv) {
     } else if (mode == "pdeathsig") {
         rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(prctl), 1,
                               SCMP_A0(SCMP_CMP_EQ, PR_SET_PDEATHSIG));
+    } else if (mode == "netns-id") {  // namespace identities cannot be read
+        rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EACCES), SCMP_SYS(readlink), 0);
+    } else if (mode == "netns-inspect") {  // the worker cannot list interfaces
+        rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(socket), 1,
+                              SCMP_A0(SCMP_CMP_EQ, AF_NETLINK));
+    } else if (mode == "stdin-fake") {  // redirecting stdin "succeeds" but does nothing
+        rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(0), SCMP_SYS(dup2), 1,
+                              SCMP_A1(SCMP_CMP_EQ, STDIN_FILENO));
     } else if (mode == "seccomp-fake") {  // filter loading "succeeds" but does nothing
         rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(0), SCMP_SYS(seccomp), 0) |
              seccomp_rule_add(ctx, SCMP_ACT_ERRNO(0), SCMP_SYS(prctl), 1,

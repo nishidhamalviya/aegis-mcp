@@ -67,6 +67,13 @@ bool null_stdin() {
     return ok;
 }
 
+// null_stdin() only redirects; this confirms what descriptor 0 actually is.
+bool stdin_is_null() {
+    struct stat st{};
+    return !fstat(STDIN_FILENO, &st) && S_ISCHR(st.st_mode) &&
+           major(st.st_rdev) == 1 && minor(st.st_rdev) == 3;
+}
+
 // Confirms that nothing above stderr is open.
 bool only_std_fds() {
     DIR* d = opendir("/proc/self/fd");
@@ -96,6 +103,11 @@ int worker(const char* dir, const std::string& host_net,
     // Drop every inherited descriptor and confirm it.
     if (syscall(__NR_close_range, 3U, ~0U, 0)) return 2;  // all of them, even above 1023
     if (!only_std_fds()) { say("[fd] REJECTED: descriptors above 2 still open\n"); return 2; }
+    // Checked again here, at the boundary that matters.
+    if (!stdin_is_null() || !safe_stream(STDOUT_FILENO) || !safe_stream(STDERR_FILENO)) {
+        say("[io] REJECTED: unsafe standard stream in worker\n");
+        return 3;
+    }
     say("[fd] ACTIVE (verified): inherited descriptors closed, stdin is /dev/null\n");
     // Compared with the identity captured before any isolation.
     if (!aegis::network_isolated(host_net)) {
@@ -119,10 +131,15 @@ int worker(const char* dir, const std::string& host_net,
         return 2;
     }
 
-    // Mandatory self-check before any workload: a direct syscall must be refused.
+    // Mandatory self-check before any workload: direct syscalls must be refused.
     errno = 0;
     if (syscall(SYS_getppid) != -1 || errno != EPERM) {
         say("[seccomp] REJECTED: UNVERIFIED, getppid was not refused\n");
+        return 2;
+    }
+    errno = 0;
+    if (syscall(SYS_socket, AF_INET, SOCK_STREAM, 0) != -1 || errno != EPERM) {
+        say("[seccomp] REJECTED: UNVERIFIED, socket was not refused\n");
         return 2;
     }
     say("[seccomp] ACTIVE (verified)\n");
