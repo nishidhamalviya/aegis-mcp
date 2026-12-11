@@ -19,6 +19,13 @@ sockets as stdio (Node.js does) need a pipe relay.
 
 Whatever reads a pipe or terminal can still forward the output elsewhere.
 
+## Namespace setup
+Rejected in every mode (root too): incomplete UID/GID mapping, a new mount
+namespace whose mounts cannot be made recursively private, or a user or mount
+namespace that unshare() reported as created but cannot be verified. Only a
+failed unshare() is tolerated by --best-effort. A worker in a PID
+namespace must be PID 1 and differ from the original namespace.
+
 ## Layers
 - seccomp: default EPERM; allows write (fd 1, 2), getpid, exit_group.
 - namespaces: user, mount, PID, network. Needs no root.
@@ -47,6 +54,9 @@ Whatever reads a pipe or terminal can still forward the output elsewhere.
 - net_fail_*, net_fake_*: namespace creation fails, or reports success but does nothing.
 - userns_fail_best_effort (skipped as root), strict_no_landlock, seccomp_unverified.
 - stdio_and_fds: accepted and rejected output types, and sockets above fd 2.
+- mount_private_fail_*, idmap_fail_*, pid_fake_*: simulated setup failures.
+- userns_fake_*, mntns_fake_*, mntns_fail_*: unverified versus failed creation.
+- ns_id_maps, ns_mount_private, ns_pid_identity, ns_read_link, ns_put: the namespace helpers on their own.
 - net_check: the worker's network check on its own.
 - parent_death: a worker whose parent already died refuses to continue, with and
   without a PID namespace. It tests the helper, not the whole sandbox.

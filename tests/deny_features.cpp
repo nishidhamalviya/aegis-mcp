@@ -1,7 +1,9 @@
 // Test helper: runs a program with selected kernel features made unavailable.
 // Usage: deny_features <mode> <program> [args...]
 #include <seccomp.h>
+#include <fcntl.h>
 #include <sched.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <unistd.h>
 #include <cerrno>
@@ -30,6 +32,20 @@ int main(int argc, char** argv) {
     else if (mode == "userns") {
         if (getuid() == 0) return 3;  // root needs no user namespace: skip
         rc = unshare_of(CLONE_NEWUSER, EPERM);
+    } else if (mode == "userns-fake") {
+        rc = unshare_of(CLONE_NEWUSER, 0);
+    } else if (mode == "mntns") {
+        rc = unshare_of(CLONE_NEWNS, EPERM);
+    } else if (mode == "mntns-fake") {
+        rc = unshare_of(CLONE_NEWNS, 0);
+    } else if (mode == "pidns-fake") {
+        rc = unshare_of(CLONE_NEWPID, 0);
+    } else if (mode == "mount-private") {  // matches only the exact required flags
+        rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(mount), 1,
+                              SCMP_A3(SCMP_CMP_EQ, MS_REC | MS_PRIVATE));
+    } else if (mode == "idmap") {  // the ID map files are the only plain write-only opens
+        rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EACCES), SCMP_SYS(openat), 1,
+                              SCMP_A2(SCMP_CMP_EQ, O_WRONLY | O_CLOEXEC));
     } else if (mode == "pidfd") {
         rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(ENOSYS), SCMP_SYS(pidfd_open), 0);
     } else if (mode == "pdeathsig") {

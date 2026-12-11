@@ -82,11 +82,15 @@ bool only_std_fds() {
     return ok;
 }
 
-int worker(const char* dir, const std::string& host_net, int parent_pidfd, bool pid_ns, bool best_effort, bool burn) {
+int worker(const char* dir, const std::string& host_net,
+           const std::string& host_pid, int parent_pidfd, bool pid_ns, bool best_effort, bool burn) {
     if (!bound_to_parent(parent_pidfd, "worker")) return 2;
     say("[lifecycle] ACTIVE: worker dies with supervisor\n");
     if (pid_ns) {
-        if (getpid() != 1) return 2;
+        if (!aegis::pid_isolated(host_pid)) {
+            say("[ns] REJECTED: pid namespace UNVERIFIED in worker\n");
+            return 2;
+        }
         say("[ns] pid ACTIVE (verified)\n");
     }
     // Drop every inherited descriptor and confirm it.
@@ -154,10 +158,23 @@ int wait_for(pid_t pid) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : 2;
 }
 
-int supervisor(const char* dir, const std::string& host_net, int top_pidfd, bool best_effort, bool burn) {
+int supervisor(const char* dir, const std::string& host_net,
+               const std::string& host_pid, int top_pidfd, bool best_effort, bool burn) {
     if (!bound_to_parent(top_pidfd, "supervisor")) return 2;
     const bool root = getuid() == 0;  // read before entering a user namespace
     const aegis::Namespaces ns = aegis::isolate();
+    if (ns.mapping_failed) {
+        say("[ns] REJECTED: UID/GID mapping failed; no worker started\n");
+        return 3;
+    }
+    if (ns.private_failed) {
+        say("[ns] REJECTED: cannot make mounts private; no worker started\n");
+        return 3;
+    }
+    if (ns.unverified) {  // --best-effort tolerates failed creation only
+        say("[ns] REJECTED: user or mount namespace created but unverified; no worker started\n");
+        return 3;
+    }
     // Non-root needs its own user namespace (created and ID-mapped) in every mode.
     if (!root && !ns.user) {
         say("[ns] REJECTED: non-root user namespace unavailable; no worker started\n");
@@ -180,7 +197,7 @@ int supervisor(const char* dir, const std::string& host_net, int top_pidfd, bool
     if (self < 0) { say("[lifecycle] REJECTED: pidfd unavailable\n"); return 2; }
     const pid_t pid = fork();
     if (pid < 0) return 2;
-    if (pid == 0) _exit(worker(dir, host_net, self, ns.pid, best_effort, burn));
+    if (pid == 0) _exit(worker(dir, host_net, host_pid, self, ns.pid, best_effort, burn));
     return wait_for(pid);
 }
 }  // namespace
@@ -204,6 +221,11 @@ int main(int argc, char** argv) {
         say("[net] REJECTED: cannot read the original network namespace\n");
         return 3;
     }
+    const std::string host_pid = aegis::pid_identity();
+    if (host_pid.empty()) {
+        say("[ns] REJECTED: cannot read the original PID namespace\n");
+        return 3;
+    }
     char dir[] = "/tmp/aegis-XXXXXX";
     if (!mkdtemp(dir)) return 2;
     const std::string file = std::string(dir) + "/ok";
@@ -216,7 +238,7 @@ int main(int argc, char** argv) {
             say("[lifecycle] REJECTED: pidfd unavailable\n");
         } else {
             const pid_t pid = fork();
-            if (pid == 0) _exit(supervisor(dir, host_net, self, best_effort, burn));
+            if (pid == 0) _exit(supervisor(dir, host_net, host_pid, self, best_effort, burn));
             if (pid > 0) code = wait_for(pid);
             close(self);
         }
