@@ -15,8 +15,9 @@ int main(int argc, char** argv) {
     const std::string_view mode = argv[1];
     scmp_filter_ctx ctx = seccomp_init(SCMP_ACT_ALLOW);
     if (!ctx) return 2;
-    auto landlock = [&] {
-        return seccomp_rule_add(ctx, SCMP_ACT_ERRNO(ENOSYS), SCMP_SYS(landlock_create_ruleset), 0);
+    auto landlock = [&](int error) {
+        return seccomp_rule_add(ctx, SCMP_ACT_ERRNO(error),
+                                SCMP_SYS(landlock_create_ruleset), 0);
     };
     auto unshare_of = [&](int flag, int error) {  // error 0 = fake success
         return seccomp_rule_add(ctx, SCMP_ACT_ERRNO(error), SCMP_SYS(unshare), 1,
@@ -25,8 +26,9 @@ int main(int argc, char** argv) {
     };
     int rc = -1;
     if (mode == "all")
-        rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(unshare), 0) | landlock();
-    else if (mode == "landlock") rc = landlock();
+        rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(unshare), 0) | landlock(ENOSYS);
+    else if (mode == "landlock") rc = landlock(ENOSYS);
+    else if (mode == "landlock-eperm") rc = landlock(EPERM);
     else if (mode == "pidns") rc = unshare_of(CLONE_NEWPID, EPERM);
     else if (mode == "netns") rc = unshare_of(CLONE_NEWNET, EPERM);
     else if (mode == "netns-fake") rc = unshare_of(CLONE_NEWNET, 0);

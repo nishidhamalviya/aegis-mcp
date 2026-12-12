@@ -77,6 +77,13 @@ with --best-effort (exit 3). A listed limit above the inherited hard limit fails
 (exit 2) instead of being lowered. Unlisted limits keep the defaults, lowered to the
 hard limit if needed.
 
+**Landlock compatibility:** This build requires Landlock ABI 5 or newer (introduced
+in mainline Linux 6.10; vendor kernels may backport it). The runtime checks the ABI,
+not the kernel version. An older ABI causes rejection (exit 3) in strict mode or
+when a filesystem policy is requested, including with --best-effort. Without an
+explicit filesystem policy, --best-effort may continue without Landlock filesystem
+restrictions.
+
 ## Policy limitations
 - Directories can only be read. There is no write access.
 - The built-in probes cannot use them: seccomp blocks openat. The Landlock rules are

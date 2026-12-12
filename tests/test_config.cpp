@@ -236,14 +236,20 @@ static int owner_directory() {
 }
 
 static int landlock() {
-    const std::string a = base + "/data", b = base + "/more", outside = base + "/outside";
+    const std::string a = base + "/data";
+    const std::string b = base + "/more";
+    const std::string outside = base + "/outside";
+
     for (const std::string& d : {a, b, outside}) {
         fs::create_directory(d);
         std::ofstream(d + "/f") << "x";
     }
+
     fs::create_symlink(outside + "/f", a + "/escape");
+
     Policy policy;
     accepted(dirs(quoted(a) + "," + quoted(b)), &policy);
+
     const std::string denied = outside + "/f";
 
     const auto opens = [](const std::string& path, int flags) {
@@ -251,40 +257,115 @@ static int landlock() {
         if (fd >= 0) close(fd);
         return fd >= 0;
     };
+
     const int code = in_child([&] {
-        const int rc = aegis::restrict_filesystem(*policy.read_only, denied.c_str());
-        if (rc == -ENOSYS || rc == -EOPNOTSUPP) return 3;
-        if (rc) return 1;
-        const bool ok = opens(a + "/f", O_RDONLY) && opens(b + "/f", O_RDONLY) &&
-                        !opens(denied, O_RDONLY) && !opens(a + "/escape", O_RDONLY) &&
-                        !opens("/etc/passwd", O_RDONLY) && !opens(a + "/f", O_WRONLY) &&
-                        !opens(a + "/new", O_WRONLY | O_CREAT) && unlink((a + "/f").c_str()) != 0;
+        const auto result =
+            aegis::restrict_filesystem(*policy.read_only, denied.c_str());
+
+        if (result.status == aegis::FsStatus::Unavailable)
+            return 3;
+
+        if (result.status != aegis::FsStatus::Applied)
+            return 1;
+
+        const bool ok =
+            opens(a + "/f", O_RDONLY) &&
+            opens(b + "/f", O_RDONLY) &&
+            !opens(denied, O_RDONLY) &&
+            !opens(a + "/escape", O_RDONLY) &&
+            !opens("/etc/passwd", O_RDONLY) &&
+            !opens(a + "/f", O_WRONLY) &&
+            !opens(a + "/f", O_WRONLY | O_TRUNC) &&
+            (::truncate((a + "/f").c_str(), 0) < 0 && errno == EACCES) &&
+            !opens(a + "/new", O_WRONLY | O_CREAT) &&
+            unlink((a + "/f").c_str()) != 0;
+
         return ok ? 0 : 1;
     });
+
     if (code == 3) return 3;
-    check(code == 0, "allowed directories are read-only and nothing else is reachable");
+
+    check(code == 0,
+          "allowed directories are read-only and nothing else is reachable");
+
+    // O_PATH can open this directory, but O_RDONLY must fail for its owner.
+    // This exercises the post-enforcement verification failure path.
+    if (geteuid() != 0) {
+        const std::string no_read = base + "/no-read";
+        fs::create_directory(no_read);
+
+        struct stat st{};
+        const int fd = aegis::open_dir_no_symlinks(no_read.c_str());
+        const bool identity_ok = fd >= 0 && fstat(fd, &st) == 0;
+        if (fd >= 0) close(fd);
+
+        check(identity_ok, "no-read directory identity captured");
+
+        if (identity_ok) {
+            const auto original_permissions =
+                fs::status(no_read).permissions();
+
+            fs::permissions(no_read, fs::perms::none);
+
+            const aegis::AllowedDir nr{
+                no_read, st.st_dev, st.st_ino
+            };
+
+            const int reopen_code = in_child([&] {
+                const auto result =
+                    aegis::restrict_filesystem({nr}, denied.c_str());
+
+                return result.status == aegis::FsStatus::Failed &&
+                       result.error == EACCES ? 0 : 1;
+            });
+
+            fs::permissions(no_read, original_permissions);
+            check(reopen_code == 0,
+                  "post-enforcement reopen failure is fatal");
+        }
+    }
+
+    // The canary check fails if the denied file is actually allowed.
     check(in_child([&] {
-        const int rc = aegis::restrict_filesystem({}, denied.c_str());
-        return rc == 0 && !opens(a + "/f", O_RDONLY) ? 0 : 1;
+        const auto result = aegis::restrict_filesystem({}, denied.c_str());
+
+        return result.status == aegis::FsStatus::Applied &&
+               !opens(a + "/f", O_RDONLY) ? 0 : 1;
     }) == 0, "empty list grants nothing");
-    // The canary check itself: it fails if the "denied" file is in fact allowed.
+
     check(in_child([&] {
-        return aegis::restrict_filesystem(*policy.read_only, (a + "/f").c_str()) ? 0 : 1;
+        const auto result =
+            aegis::restrict_filesystem(*policy.read_only, (a + "/f").c_str());
+
+        return result.status == aegis::FsStatus::Failed &&
+               result.error == EINVAL ? 0 : 1;
     }) == 0, "readable canary accepted");
-    // A directory replaced after validation is refused.
+
+    // A directory replaced after validation must be refused.
     fs::rename(a, base + "/old");
     fs::create_directory(a);
+
     check(in_child([&] {
-        return aegis::restrict_filesystem(*policy.read_only, denied.c_str()) == -ESTALE ? 0 : 1;
+        const auto result =
+            aegis::restrict_filesystem(*policy.read_only, denied.c_str());
+
+        return result.status == aegis::FsStatus::Failed &&
+               result.error == ESTALE ? 0 : 1;
     }) == 0, "replaced directory accepted");
+
     fs::remove(a);
     fs::create_directory_symlink(base + "/old", a);
+
     check(in_child([&] {
-        return aegis::restrict_filesystem(*policy.read_only, denied.c_str()) == -ELOOP ? 0 : 1;
+        const auto result =
+            aegis::restrict_filesystem(*policy.read_only, denied.c_str());
+
+        return result.status == aegis::FsStatus::Failed &&
+               result.error == ELOOP ? 0 : 1;
     }) == 0, "directory swapped for a symlink accepted");
+
     return 0;
 }
-
 int main(int argc, char** argv) {
     const std::string_view which = argc == 2 ? argv[1] : "";
     char dir[] = "/tmp/aegis-config-XXXXXX";

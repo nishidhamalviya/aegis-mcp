@@ -85,12 +85,15 @@ def filesystem():
     for mode in MODES:
         status, out = run(*mode, "--config", config(policy), deny_mode="landlock")
         assert status == 3 and "ALLOWED getpid" not in out, (mode, status)
-    refused(3, "[fs] REJECTED: the policy's directories", "--best-effort", "--config",
+    refused(3, "[fs] REJECTED: required Landlock enforcement unavailable", "--best-effort", "--config",
             config(policy), deny_mode="landlock")
     # A policy without directories leaves best-effort behaviour as it was.
     status, out = run("--best-effort", "--config", config(limits_policy(cpu_seconds=1)),
                       deny_mode="landlock")
     assert status == 0 and "[fs] landlock UNAVAILABLE" in out
+    # EPERM is an enforcement failure, even in best-effort mode.
+    refused(3, "[fs] REJECTED: filesystem enforcement failed",
+            "--best-effort", deny_mode="landlock-eperm")
 
 def rejected():
     for mode in MODES:
