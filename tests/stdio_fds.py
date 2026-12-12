@@ -52,6 +52,19 @@ for mode in ([], ["--best-effort"]):
         number = 1 if stream == "stdout" else 2
         rejected(run(mode, preexec_fn=lambda: os.close(number)), (mode, stream, "closed"))
 
+# A socket on stdin is replaced with /dev/null: nothing is read from or sent to it.
+for mode in ([], ["--best-effort"]):
+    ours, peer = tcp_pair()
+    peer.sendall(b"from-peer")
+    done = run(mode, stdin=ours)
+    assert done.returncode in (0, 3), done  # 3: strict mode on a host missing a layer
+    if mode:
+        assert done.returncode == 0 and b"stdin is /dev/null" in done.stdout, done
+    assert ours.recv(64) == b"from-peer", "stdin socket was read"
+    ours.close()
+    assert received(peer) == b"", "bytes sent through stdin"
+    peer.close()
+
 # Accepted: pipes and /dev/null.
 done = run(["--best-effort"])
 assert done.returncode == 0 and b"ALLOWED getpid" in done.stdout, done

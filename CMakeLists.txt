@@ -8,9 +8,12 @@ set(CMAKE_CXX_EXTENSIONS ON)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SECCOMP REQUIRED IMPORTED_TARGET libseccomp>=2.5)
 
+find_package(nlohmann_json 3.10.5 REQUIRED)
+
 add_executable(sandbox src/main.cpp src/policy.cpp src/namespaces.cpp
-                       src/filesystem.cpp src/limits.cpp)
+                       src/filesystem.cpp src/limits.cpp src/config.cpp)
 target_include_directories(sandbox PRIVATE include)
+target_link_libraries(sandbox PRIVATE nlohmann_json::nlohmann_json)
 add_executable(deny_features tests/deny_features.cpp)
 foreach(t sandbox deny_features)
   target_compile_options(${t} PRIVATE -Wall -Wextra)
@@ -111,3 +114,55 @@ add_test(NAME mntns_fail_strict COMMAND ${check} 3 "[ns] REJECTED: strict mode" 
 add_test(NAME mntns_fail_best_effort COMMAND ${check} 0 "mnt UNAVAILABLE+ALLOWED getpid"
          ${deny} mntns ${app} --best-effort)
 set_tests_properties(mntns_fail_strict mntns_fail_best_effort PROPERTIES TIMEOUT 30)
+
+# Each network layer on its own: real connection attempts, then raw syscalls.
+add_executable(net_access tests/net_access.cpp src/namespaces.cpp src/policy.cpp)
+target_include_directories(net_access PRIVATE include)
+target_compile_options(net_access PRIVATE -Wall -Wextra)
+target_link_libraries(net_access PRIVATE PkgConfig::SECCOMP)
+foreach(layer namespace seccomp)
+  add_test(NAME net_access_${layer} COMMAND net_access ${layer})
+  set_tests_properties(net_access_${layer} PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 30)
+endforeach()
+
+# Verification failures at each boundary, in both modes.
+foreach(mode best_effort strict)
+  set(flag "")
+  if(mode STREQUAL "best_effort")
+    set(flag --best-effort)
+  endif()
+  add_test(NAME net_id_unreadable_${mode}
+           COMMAND ${check} 3 "[net] REJECTED: cannot read the original" ${deny} netns-id ${app} ${flag})
+  add_test(NAME stdin_unverified_${mode}
+           COMMAND ${check} 3 "[io] REJECTED: unsafe standard stream"
+           sh -c "exec \"$@\" </dev/zero" sh ${deny} stdin-fake ${app} ${flag})
+  set_tests_properties(net_id_unreadable_${mode} stdin_unverified_${mode} PROPERTIES TIMEOUT 30)
+endforeach()
+# Strict mode on a host without Landlock stops later, so this boundary needs best effort.
+add_test(NAME net_worker_unverified
+         COMMAND ${check} 3 "[net] REJECTED: worker is not network-isolated"
+         ${deny} netns-inspect ${app} --best-effort)
+set_tests_properties(net_worker_unverified PROPERTIES TIMEOUT 30)
+
+# JSON policy: validation, enforcement of directories and limits, and whole runs.
+add_executable(test_config tests/test_config.cpp src/config.cpp src/filesystem.cpp)
+target_include_directories(test_config PRIVATE include)
+target_compile_options(test_config PRIVATE -Wall -Wextra)
+target_link_libraries(test_config PRIVATE nlohmann_json::nlohmann_json)
+add_executable(limits_check tests/limits_check.cpp src/limits.cpp)
+target_include_directories(limits_check PRIVATE include)
+target_compile_options(limits_check PRIVATE -Wall -Wextra)
+foreach(name parse directories landlock owner-file owner-directory)
+  add_test(NAME config_${name} COMMAND test_config ${name})
+  set_tests_properties(config_${name} PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 30)
+endforeach()
+foreach(name defaults cpu memory processes files file_size hard_limit)
+  add_test(NAME limit_${name} COMMAND limits_check ${name})
+  set_tests_properties(limit_${name} PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 30)
+endforeach()
+foreach(name limits filesystem rejected isolation)
+  add_test(NAME config_run_${name}
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/config_run.py
+                   ${name} ${app} ${deny} ${CMAKE_CURRENT_SOURCE_DIR}/config/policy.example.json)
+  set_tests_properties(config_run_${name} PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 60)
+endforeach()
