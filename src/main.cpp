@@ -118,25 +118,39 @@ int worker(const char* dir, const aegis::Policy& policy, const std::string& host
     }
     say("[net] ACTIVE (verified in worker)\n");
 
-    // A policy's directories replace the temporary one, whose file must then be denied.
-    std::vector<std::string> applied;
-    const int fs = policy.read_only
-        ? aegis::restrict_filesystem(*policy.read_only, (std::string(dir) + "/ok").c_str(), &applied)
+    // A policy's directories replace the temporary directory, so dir/ok
+    // must then be denied. Retain its descriptor to test seccomp independently.
+    int metadata_fd = open((std::string(dir) + "/ok").c_str(),
+                           O_RDONLY | O_CLOEXEC);
+    if (metadata_fd < 0) return 2;
+    const int retained_metadata_fd =
+        fcntl(metadata_fd, F_DUPFD_CLOEXEC, 4);
+    close(metadata_fd);
+    if (retained_metadata_fd < 0) return 2;
+    metadata_fd = retained_metadata_fd;
+
+    const aegis::FsResult fs = policy.read_only
+        ? aegis::restrict_filesystem(*policy.read_only,
+                                     (std::string(dir) + "/ok").c_str())
         : aegis::restrict_filesystem(dir);
-    if (fs == 0) {
+
+    if (fs.status == aegis::FsStatus::Applied) {
         say("[fs] landlock ACTIVE (verified)\n");
-        for (const std::string& path : applied)
+        for (const std::string& path : fs.applied)
             say("[fs] allowed read-only: " + aegis::printable(path) + "\n");
-    } else {
-        // With a policy, only a kernel without Landlock counts as unavailable.
-        const bool failed = policy.read_only && fs != -ENOSYS && fs != -EOPNOTSUPP;
-        say(std::string("[fs] landlock ") + (failed ? "FAILED: " : "UNAVAILABLE: ") +
-            std::strerror(-fs) + "\n");
-        if (policy.read_only) {  // a requested policy is never dropped, in any mode
-            say("[fs] REJECTED: the policy's directories cannot be enforced\n");
+    } else if (fs.status == aegis::FsStatus::Unavailable) {
+        say("[fs] landlock UNAVAILABLE: " +
+            std::string(std::strerror(fs.error)) + "\n");
+
+        if (policy.read_only || !best_effort) {
+            say("[fs] REJECTED: required Landlock enforcement unavailable\n");
             return 3;
         }
-        if (!best_effort) { say("[fs] REJECTED: strict mode requires Landlock\n"); return 3; }
+    } else {
+        say("[fs] landlock FAILED: " +
+            std::string(std::strerror(fs.error)) + "\n");
+        say("[fs] REJECTED: filesystem enforcement failed\n");
+        return 3;
     }
     // A valid fd 3 (a copy of stdout) so the blocked-write probe is meaningful.
     if (dup2(STDOUT_FILENO, 3) != 3) return 2;
@@ -167,6 +181,7 @@ int worker(const char* dir, const aegis::Policy& policy, const std::string& host
     // Workload.
     bool ok = true;
     ok &= blocked("getppid", syscall(SYS_getppid));
+    ok &= blocked("fchmod (valid fd)", syscall(SYS_fchmod, metadata_fd, 0600));
     ok &= blocked("openat", syscall(SYS_openat, AT_FDCWD, "/", O_RDONLY));
     ok &= blocked("socket", syscall(SYS_socket, AF_UNIX, SOCK_STREAM, 0));
     ok &= blocked("dup", syscall(SYS_dup, 1));
@@ -174,6 +189,18 @@ int worker(const char* dir, const aegis::Policy& policy, const std::string& host
     const long forked = syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);
     if (forked == 0) _exit(1);
     ok &= blocked("clone (fork)", forked);
+
+    // Metadata-changing syscalls must remain denied by seccomp.
+    const char* invalid_path = reinterpret_cast<const char*>(1);
+    ok &= blocked("chmod", syscall(SYS_fchmodat, AT_FDCWD, invalid_path, 0600));
+    ok &= blocked("chown", syscall(SYS_fchownat, AT_FDCWD, invalid_path, 0, 0, 0));
+    ok &= blocked("setxattr",
+                  syscall(SYS_setxattr, invalid_path, invalid_path,
+                          invalid_path, 1, 0));
+    ok &= blocked("utimensat",
+                  syscall(SYS_utimensat, AT_FDCWD, invalid_path,
+                          invalid_path, 0));
+
     if (getpid() <= 0) return 1;
     say("[seccomp] ALLOWED getpid and write\n");
     if (burn) for (volatile bool spin = true; spin;) {}

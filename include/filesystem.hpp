@@ -11,17 +11,35 @@ struct AllowedDir {
     ino_t ino;
 };
 
+enum class FsStatus {
+    Applied,
+    Unavailable,
+    Failed
+};
+
+struct FsResult {
+    FsStatus status = FsStatus::Failed;
+    int error = 0;
+    std::vector<std::string> applied;
+};
+
 // Opens a directory, refusing a symlink in any component. -1 and errno on failure.
 int open_dir_no_symlinks(const char* path);
 
-// Landlock: read-only access to `dir`, nothing else. Returns 0 only after
-// verifying that dir/ok is readable and /etc/passwd is not; else -errno.
-int restrict_filesystem(const char* dir);
+// Applies Landlock read-only access restrictions to the specified directories.
+// Landlock does not block all metadata changes (for example, chmod/chown,
+// timestamp or extended-attribute changes); seccomp provides the separate
+// syscall-denial layer required by the sandbox policy.
+// Checks directory identities and verifies denied_file remains inaccessible.
+// Unavailable means the required Landlock ABI is unsupported.
+// Failed means enforcement or verification failed (including ESTALE).
+// On Applied, applied lists the paths whose rules were installed.
+FsResult restrict_filesystem(
+    const std::vector<AllowedDir>& allowed,
+    const char* denied_file
+);
 
-// Landlock: read-only access to exactly the `allowed` directories. Returns 0 only
-// after verifying each is readable and `denied_file` is not; else -errno
-// (-ESTALE if a directory is no longer the one that was validated). `applied` gets
-// each path whose rule the kernel accepted, so callers report what was done.
-int restrict_filesystem(const std::vector<AllowedDir>& allowed, const char* denied_file,
-                        std::vector<std::string>* applied = nullptr);
+// Applies the same restrictions to a temporary directory, denying /etc/passwd.
+FsResult restrict_filesystem(const char* dir);
+
 }
