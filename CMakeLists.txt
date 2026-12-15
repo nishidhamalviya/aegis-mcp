@@ -166,3 +166,77 @@ foreach(name limits filesystem rejected isolation)
                    ${name} ${app} ${deny} ${CMAKE_CURRENT_SOURCE_DIR}/config/policy.example.json)
   set_tests_properties(config_run_${name} PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 60)
 endforeach()
+
+# ---------------------------------------------------------------------------
+# Milestone 4 components: tool request parser, authorizer, event recorder.
+# They are tested here and are NOT linked into `sandbox` (execution is not integrated).
+#
+# Optional sanitizers, applied only to the targets below (never to `sandbox`):
+#   cmake -S . -B build-asan -DAEGIS_SANITIZE=address   # AddressSanitizer + UBSan
+#   cmake -S . -B build-tsan -DAEGIS_SANITIZE=thread    # ThreadSanitizer
+# Release check: cmake -S . -B build-rel -DCMAKE_BUILD_TYPE=Release. The tests use
+# CHECK() from tests/test_check.hpp, which does not depend on NDEBUG.
+# ---------------------------------------------------------------------------
+set(AEGIS_SANITIZE "" CACHE STRING
+    "Sanitizer for the Milestone 4 test targets only: address (ASan+UBSan), thread, or empty")
+set_property(CACHE AEGIS_SANITIZE PROPERTY STRINGS "" address thread)
+if(NOT AEGIS_SANITIZE STREQUAL "" AND NOT AEGIS_SANITIZE STREQUAL "address"
+   AND NOT AEGIS_SANITIZE STREQUAL "thread")
+  message(FATAL_ERROR "AEGIS_SANITIZE must be empty, address or thread")
+endif()
+
+find_package(Threads REQUIRED)
+
+# aegis_m4_test(<ctest name> <target> <timeout seconds> <sources...>)
+function(aegis_m4_test test_name target timeout)
+  add_executable(${target} ${ARGN})
+  target_include_directories(${target} PRIVATE include tests)
+  target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+  # Turns misuse of standard containers (for example dereferencing an empty optional)
+  # into an abort instead of undefined behavior that might happen to pass.
+  target_compile_definitions(${target} PRIVATE _GLIBCXX_ASSERTIONS)
+  target_link_libraries(${target} PRIVATE nlohmann_json::nlohmann_json Threads::Threads
+                                          ${CMAKE_DL_LIBS})
+  if(AEGIS_SANITIZE STREQUAL "address")
+    target_compile_options(${target} PRIVATE -fsanitize=address,undefined
+                                             -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+    target_link_options(${target} PRIVATE -fsanitize=address,undefined)
+  elseif(AEGIS_SANITIZE STREQUAL "thread")
+    target_compile_options(${target} PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
+    target_link_options(${target} PRIVATE -fsanitize=thread)
+  endif()
+  add_test(NAME ${test_name} COMMAND ${target})
+  set_tests_properties(${test_name} PROPERTIES TIMEOUT ${timeout})
+endfunction()
+
+# Security event model, timestamps and serialization.
+aegis_m4_test(security_event test_security_event 60
+    tests/test_security_event.cpp)
+
+# Security event recorder (safe open, serialized appends, rollback of partial writes).
+aegis_m4_test(event_recorder test_event_recorder 240
+    tests/test_event_recorder.cpp
+    events/event_recorder.cpp
+    src/filesystem.cpp)
+
+# Tool request schema validation.
+aegis_m4_test(tool_request test_tool_request 60
+    tests/test_tool_request.cpp
+    src/tool_request.cpp)
+
+# Tool authorization and descriptor-based filesystem capabilities.
+aegis_m4_test(tool_authorizer test_tool_authorizer 120
+    tests/test_tool_authorizer.cpp
+    src/tool_authorizer.cpp
+    src/read_capability.cpp
+    src/filesystem.cpp)
+
+# Kernel-level RESOLVE_NO_XDEV bind-mount boundary test.
+aegis_m4_test(mount_boundary test_mount_boundary 30
+    tests/test_mount_boundary.cpp)
+set_tests_properties(mount_boundary PROPERTIES SKIP_RETURN_CODE 3)
+
+# CHECK() must stay active under NDEBUG. Always built with -DNDEBUG, in every build type.
+aegis_m4_test(check_macro test_check_selftest 30
+    tests/test_check_selftest.cpp)
+target_compile_definitions(test_check_selftest PRIVATE NDEBUG)
