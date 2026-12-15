@@ -156,3 +156,66 @@ namespace must be PID 1 and differ from the original namespace.
 
 Probed: getppid, openat, socket, dup, write to fd 3, clone.
 Not tested: external network traffic, partial namespace failure, other architectures.
+
+## Milestone 4 components (tested, not integrated)
+The tool request parser, tool authorizer and security event recorder are built and
+tested by CTest. **They are not linked into `sandbox`, and no tool runs.** There is
+no Tool Gateway yet; `shell.run` and `database.query` are denied because the
+authorizer only knows `filesystem.read`. The sandbox layers above (seccomp, Landlock,
+namespaces, rlimits) are unchanged and remain independently effective.
+
+**Authorization and execution are separate.** `authorize_tool()` never reads file
+contents. An Allow means "this was a regular file reachable from a verified policy
+directory without symlinks, `..` or mount crossings, at this moment", and it carries a
+`ReadGrant`: a close-on-exec, read-only descriptor for the exact regular file
+that was opened and verified during authorization. It also retains directory and
+relative-path strings for audit labels only; those strings are not permissions.
+The executor calls `open_granted_file(grant)`, which duplicates the retained file
+descriptor with close-on-exec semantics. It does not resolve the pathname again.
+Renaming, unlinking or replacing the pathname therefore does not redirect an
+existing grant to a different file. Denials share one reason, so they do not reveal
+whether a name exists.
+
+**Interface a future worker needs (not implemented).** The supervisor, which holds the
+grant, opens the file and passes only the resulting descriptor to the worker. The
+worker must never receive the grant, the directory descriptor or a path. Doing that
+requires a seccomp allowance for reading that one descriptor, which changes the
+default-deny filter and needs a human design review.
+
+**Event recorder guarantees.** One JSON object per line. The log must be a regular
+file owned by the current user, mode 0600, one hard link, in a directory owned by the
+current user and not group/world-writable, reached without symlinks; opening never
+blocks on FIFOs or devices. `record()` returns only after the whole line is written and
+`fdatasync` succeeded. After a partial write, the recorder truncates the
+partial record and synchronizes that rollback before remaining usable. If truncation
+or rollback synchronization fails, it disables itself. If synchronization of a
+complete record fails, that record's persistence is indeterminate and the recorder
+also disables itself. Writers are serialized (mutex and `flock`). A log whose last record is incomplete is refused at open. **This is not
+tamper-proofing:** the same user or root can edit, truncate or replace the file.
+Detecting that needs a hash chain anchored outside the file, or an append-only
+attribute set by root; neither exists yet. A log directly under `/tmp` is refused.
+
+**Known limitations.**
+- The recorder is not wired into the authorizer: nothing yet forces "record, then
+  execute". A caller must treat any exception from `authorize_tool` or `record` as a
+  denial.
+- A grant retains the already-opened authorized file descriptor. Renaming or replacing
+  its pathname does not redirect the existing grant; new requests against a replaced
+  policy directory are denied.
+- Ancestors of the log directory and of policy directories are checked for symlinks
+  but not for ownership.
+- `RESOLVE_NO_XDEV` means a policy directory containing another mount (bind mount,
+  separate subvolume) denies files on that mount.
+- Request identifiers must start with a letter or digit; a UTF-8 BOM is rejected.
+- `SecurityEvent` takes its timestamp when constructed, with one-second resolution.
+
+**Running the Milestone 4 tests.** Run as a normal user.
+
+    cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure
+    cmake -S . -B build-rel -DCMAKE_BUILD_TYPE=Release && cmake --build build-rel
+    ctest --test-dir build-rel --output-on-failure           # checks stay active: no assert()
+    cmake -S . -B build-asan -DAEGIS_SANITIZE=address        # ASan + UBSan, M4 tests only
+    cmake -S . -B build-tsan -DAEGIS_SANITIZE=thread         # ThreadSanitizer, M4 tests only
+
+The tests use `CHECK()` from `tests/test_check.hpp` instead of `assert()`, so they keep
+checking under `-DNDEBUG`. `check_macro` proves it by running with `NDEBUG` defined.

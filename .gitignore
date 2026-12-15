@@ -1,1 +1,9 @@
 build/
+
+# Milestone 4 build directories
+build-m4*/
+
+# Additional Milestone 4 build directories
+build-asan/
+build-rel/
+build-tsan*/
