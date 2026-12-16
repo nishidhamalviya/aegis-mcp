@@ -229,12 +229,63 @@ aegis_m4_test(tool_authorizer test_tool_authorizer 120
     tests/test_tool_authorizer.cpp
     src/tool_authorizer.cpp
     src/read_capability.cpp
+    src/read_executor.cpp
     src/filesystem.cpp)
+
+# Bounded file-read executor (pread() on a retained ReadGrant descriptor).
+aegis_m4_test(read_executor test_read_executor 120
+    tests/test_read_executor.cpp
+    src/read_executor.cpp
+    src/tool_authorizer.cpp
+    src/read_capability.cpp
+    src/filesystem.cpp)
+
+# Gateway: the sources shared by the executable and its test.
+set(AEGIS_GATEWAY_SOURCES
+    src/gateway.cpp
+    src/request_registry.cpp
+    src/tool_request.cpp
+    src/tool_authorizer.cpp
+    src/read_capability.cpp
+    src/read_executor.cpp
+    src/config.cpp
+    src/filesystem.cpp
+    events/event_recorder.cpp)
+
+# Separate executable: nothing here is linked into `sandbox`.
+add_executable(aegis_gateway
+    src/gateway_main.cpp
+    src/isolated_read_executor.cpp
+    src/namespaces.cpp
+    src/limits.cpp
+    ${AEGIS_GATEWAY_SOURCES})
+target_include_directories(aegis_gateway PRIVATE include)
+target_compile_options(aegis_gateway PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_definitions(aegis_gateway PRIVATE _GLIBCXX_ASSERTIONS)
+target_link_libraries(aegis_gateway PRIVATE
+    nlohmann_json::nlohmann_json
+    Threads::Threads
+    PkgConfig::SECCOMP)
+
+# Gateway dispatch, audit ordering and duplicate protection, with injected executors.
+aegis_m4_test(gateway test_gateway 90
+    tests/test_gateway.cpp
+    ${AEGIS_GATEWAY_SOURCES})
+
+add_test(NAME gateway_cli COMMAND ${Python3_EXECUTABLE}
+         ${CMAKE_CURRENT_SOURCE_DIR}/tests/gateway_cli.py $<TARGET_FILE:aegis_gateway>)
+set_tests_properties(gateway_cli PROPERTIES TIMEOUT 90)
 
 # Kernel-level RESOLVE_NO_XDEV bind-mount boundary test.
 aegis_m4_test(mount_boundary test_mount_boundary 30
     tests/test_mount_boundary.cpp)
 set_tests_properties(mount_boundary PROPERTIES SKIP_RETURN_CODE 3)
+
+# Empty Landlock ruleset: pathname opens are denied, already-open descriptors still work.
+aegis_m4_test(empty_landlock test_empty_landlock 60
+    tests/test_empty_landlock.cpp
+    src/filesystem.cpp)
+set_tests_properties(empty_landlock PROPERTIES SKIP_RETURN_CODE 3)
 
 # CHECK() must stay active under NDEBUG. Always built with -DNDEBUG, in every build type.
 aegis_m4_test(check_macro test_check_selftest 30

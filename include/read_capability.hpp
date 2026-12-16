@@ -4,16 +4,55 @@
 #include "unique_fd.hpp"
 
 #include <string>
+#include <utility>
 
 namespace aegis {
 
+class AuthorizationResult;
+struct Policy;
+struct ReadResult;
+struct ToolRequest;
+class ReadGrant;
+
+// Production executor: reads through the authorized descriptor in an isolated worker.
+[[nodiscard]] ReadResult isolated_read_bounded(const ReadGrant& grant);
+
+// Declared here so that ReadGrant can befriend exactly these two functions.
+[[nodiscard]] AuthorizationResult authorize_tool(const ToolRequest& request,
+                                                 const Policy& policy);
+[[nodiscard]] ReadResult read_bounded(const ReadGrant& grant);
+
 // Permission to read exactly one already-opened regular file.
-// Move-only. The descriptor refers to the file authorized, even if its
-// pathname is subsequently renamed, unlinked or replaced.
-struct ReadGrant {
-    UniqueFd file;                  // verified O_RDONLY | O_CLOEXEC descriptor
-    std::string directory_path;     // labels and logs only
-    std::string relative_path;      // audit information only
+//
+// Only authorize_tool() can create a grant from a descriptor, and only
+// read_bounded() can use that descriptor. Move-only: a moved-from grant holds no
+// descriptor, so reading through it fails with EBADF. The descriptor refers to
+// the file authorized, even if its pathname is subsequently renamed, unlinked
+// or replaced.
+class ReadGrant {
+public:
+    ReadGrant() = delete;
+    ReadGrant(const ReadGrant&) = delete;
+    ReadGrant& operator=(const ReadGrant&) = delete;
+    ReadGrant(ReadGrant&&) noexcept = default;
+    ReadGrant& operator=(ReadGrant&&) noexcept = default;
+    ~ReadGrant() = default;
+
+private:
+    ReadGrant(UniqueFd file, std::string directory_path,
+              std::string relative_path) noexcept
+        : file_(std::move(file)),
+          directory_path_(std::move(directory_path)),
+          relative_path_(std::move(relative_path)) {}
+
+    friend AuthorizationResult authorize_tool(const ToolRequest& request,
+                                              const Policy& policy);
+    friend ReadResult read_bounded(const ReadGrant& grant);
+    friend ReadResult isolated_read_bounded(const ReadGrant& grant);
+
+    UniqueFd file_;                  // verified O_RDONLY | O_CLOEXEC descriptor
+    std::string directory_path_;     // labels and logs only
+    std::string relative_path_;      // audit information only
 };
 
 // Opens dir.path refusing symlinks in every component, then confirms the opened
@@ -27,9 +66,5 @@ bool is_clean_relative_path(const std::string& relative);
 // a regular file. The returned descriptor is already open for reading.
 UniqueFd open_regular_file(int directory_fd, const std::string& relative,
                            int& error);
-
-// Returns a duplicate of the retained authorized descriptor. The caller owns
-// the returned descriptor. It does not re-resolve the pathname.
-UniqueFd open_granted_file(const ReadGrant& grant, int& error);
 
 }  // namespace aegis

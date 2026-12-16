@@ -3,6 +3,7 @@
 // The authorizer must decide from what the filesystem really contains (resolved
 // beneath a verified directory descriptor), never from how a path string is spelled.
 #include "read_capability.hpp"
+#include "read_executor.hpp"
 #include "test_check.hpp"
 #include "tool_authorizer.hpp"
 
@@ -15,10 +16,50 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
 using aegis::Decision;
+using Result = aegis::AuthorizationResult;
+
+// AuthorizationResult can be neither built nor altered from non-friend code. These
+// are concepts so that an inaccessible member is "false" instead of a hard error.
+template <class T>
+concept ExposesFields = requires(T t) { t.grant_; } || requires(T t) { t.reason_; } ||
+                        requires(T t) { t.resource_labels_; } ||
+                        requires(T t) { t.normalized_arguments_; };
+template <class T>
+concept TemporaryGivesView = requires(T t) { std::move(t).grant(); } ||
+                             requires(T t) { std::move(t).reason(); } ||
+                             requires(T t) { std::move(t).resource_labels(); } ||
+                             requires(T t) { std::move(t).normalized_arguments(); };
+
+static_assert(!ExposesFields<Result>);
+static_assert(!TemporaryGivesView<Result>);
+static_assert(!std::is_default_constructible_v<Result>);
+static_assert(!std::is_copy_constructible_v<Result>);
+static_assert(!std::is_copy_assignable_v<Result>);
+static_assert(!std::is_aggregate_v<Result>);
+static_assert(!std::is_constructible_v<Result, std::string>);
+static_assert(!std::is_constructible_v<Result, aegis::ReadGrant, nlohmann::json,
+                                       std::vector<std::string>, std::string>);
+static_assert(std::is_nothrow_move_constructible_v<Result>);
+static_assert(std::is_nothrow_move_assignable_v<Result>);
+static_assert(std::is_same_v<decltype(std::declval<Result&>().grant()),
+                             const aegis::ReadGrant*>);
+static_assert(std::is_same_v<decltype(std::declval<Result&>().reason()), const std::string&>);
+
+// The capability boundary, checked at compile time from non-friend code.
+static_assert(!std::is_default_constructible_v<aegis::ReadGrant>);
+static_assert(!std::is_copy_constructible_v<aegis::ReadGrant>);
+static_assert(!std::is_copy_assignable_v<aegis::ReadGrant>);
+static_assert(!std::is_aggregate_v<aegis::ReadGrant>);
+static_assert(!std::is_constructible_v<aegis::ReadGrant, aegis::UniqueFd, std::string,
+                                       std::string>);
+static_assert(std::is_nothrow_move_constructible_v<aegis::ReadGrant>);
+static_assert(std::is_nothrow_move_assignable_v<aegis::ReadGrant>);
 
 namespace {
 
@@ -53,36 +94,47 @@ aegis::AuthorizationResult read_path(const std::string& path, const aegis::Polic
     return authorize("filesystem.read", {{"path", path}}, policy);
 }
 
-std::string read_all(int fd) {
-    std::string text;
-    char buffer[256];
-    for (;;) {
-        const ssize_t n = ::read(fd, buffer, sizeof buffer);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        text.append(buffer, static_cast<std::size_t>(n));
-    }
-    return text;
+// Reads through the grant and returns the file's text; "<failed:ERRNO>" otherwise.
+std::string text_of(const aegis::ReadGrant& grant) {
+    const aegis::ReadResult read = aegis::read_bounded(grant);
+    if (!read.ok) return "<failed:" + std::to_string(read.error) + ">";
+    return read.content;
 }
 
-// Opens through the grant and returns the file's text; "<failed:ERRNO>" otherwise.
 std::string read_through(const aegis::AuthorizationResult& result) {
-    REQUIRE(result.grant.has_value());
-    int error = 0;
-    aegis::UniqueFd file = aegis::open_granted_file(*result.grant, error);
-    if (!file.valid()) return "<failed:" + std::to_string(error) + ">";
-    if (::lseek(file.get(), 0, SEEK_SET) < 0) {
-        return "<failed:lseek>";
+    REQUIRE(result.grant() != nullptr);
+    return text_of(*result.grant());
+}
+
+bool consistent(const Result& result) {
+    return (result.decision() == Decision::Allow) == (result.grant() != nullptr);
+}
+
+std::size_t open_descriptors() {
+    std::size_t count = 0;
+    for (const auto& entry : fs::directory_iterator("/proc/self/fd")) {
+        (void)entry;
+        ++count;
     }
-    return read_all(file.get());
+    return count;
+}
+
+void expect_moved_from(const Result& result) {
+    CHECK(consistent(result));
+    CHECK(result.decision() == Decision::Deny);
+    CHECK(result.grant() == nullptr);
+    CHECK(result.reason().empty());
+    CHECK(result.resource_labels().empty());
+    CHECK(result.normalized_arguments().is_null());
 }
 
 void expect_deny(const std::string& path, const aegis::Policy& policy, const std::string& what) {
     const aegis::AuthorizationResult result = read_path(path, policy);
-    CHECK_MSG(result.decision == Decision::Deny, "should deny: " + what);
-    CHECK_MSG(!result.grant.has_value(), "a denial must carry no grant: " + what);
-    CHECK_MSG(result.resource_labels.empty(), "a denial must carry no resource labels: " + what);
-    CHECK_MSG(!result.reason.empty(), "a denial must say why: " + what);
+    CHECK_MSG(consistent(result), "decision and grant must agree: " + what);
+    CHECK_MSG(result.decision() == Decision::Deny, "should deny: " + what);
+    CHECK_MSG(result.grant() == nullptr, "a denial must carry no grant: " + what);
+    CHECK_MSG(result.resource_labels().empty(), "a denial must carry no resource labels: " + what);
+    CHECK_MSG(!result.reason().empty(), "a denial must say why: " + what);
 }
 
 constexpr const char* UNIFORM =
@@ -117,10 +169,10 @@ void test_original_behaviour(const Fixture& f) {
     expect_deny(f.scope + "/report.txt", empty, "empty scope list");
 
     const aegis::AuthorizationResult allowed = read_path(f.scope + "/report.txt", f.policy);
-    CHECK(allowed.decision == Decision::Allow);
-    CHECK(allowed.normalized_arguments.at("path") == f.scope + "/report.txt");
-    CHECK(!allowed.resource_labels.empty());
-    CHECK(allowed.resource_labels.front() == "filesystem.read:" + f.scope);
+    CHECK(allowed.decision() == Decision::Allow);
+    CHECK(allowed.normalized_arguments().at("path") == f.scope + "/report.txt");
+    CHECK(!allowed.resource_labels().empty());
+    CHECK(allowed.resource_labels().front() == "filesystem.read:" + f.scope);
 
     expect_deny(f.scope + "-other/file.txt", f.policy, "sibling-prefix path");
 
@@ -137,9 +189,9 @@ void test_original_behaviour(const Fixture& f) {
 
     const aegis::AuthorizationResult extra = authorize(
         "filesystem.read", {{"path", f.scope + "/report.txt"}, {"mode", "write"}}, f.policy);
-    CHECK(extra.decision == Decision::Deny);
+    CHECK(extra.decision() == Decision::Deny);
 
-    CHECK(authorize("shell.run", {{"path", f.scope + "/report.txt"}}, f.policy).decision ==
+    CHECK(authorize("shell.run", {{"path", f.scope + "/report.txt"}}, f.policy).decision() ==
           Decision::Deny);
 
     // A configured identity that does not match the directory on disk must deny.
@@ -153,30 +205,68 @@ void test_original_behaviour(const Fixture& f) {
 
 void test_allow_returns_a_working_grant(const Fixture& f) {
     aegis::AuthorizationResult top = read_path(f.scope + "/report.txt", f.policy);
-    CHECK(top.decision == Decision::Allow);
-    REQUIRE(top.grant.has_value());
-    CHECK(top.grant->relative_path == "report.txt");
-    CHECK(top.grant->directory_path == f.scope);
-    CHECK(top.grant->file.valid());
+    CHECK(top.decision() == Decision::Allow);
+    REQUIRE(top.grant() != nullptr);
     CHECK(read_through(top) == "report");
 
     const aegis::AuthorizationResult nested = read_path(f.scope + "/sub/nested.txt", f.policy);
-    CHECK(nested.decision == Decision::Allow);
-    REQUIRE(nested.grant.has_value());
-    CHECK(nested.grant->relative_path == "sub/nested.txt");
+    CHECK(nested.decision() == Decision::Allow);
+    REQUIRE(nested.grant() != nullptr);
     CHECK(read_through(nested) == "nested");
 
-    // The descriptor handed out must not leak across exec.
-    const int flags = ::fcntl(top.grant->file.get(), F_GETFD);
-    CHECK(flags >= 0 && (flags & FD_CLOEXEC) != 0);
+}
 
-    // Moving a grant keeps exactly one owner of the descriptor.
-    aegis::ReadGrant moved = std::move(*top.grant);
-    CHECK(!top.grant->file.valid());
-    CHECK(moved.file.valid());
-    int error = 0;
-    aegis::UniqueFd file = aegis::open_granted_file(moved, error);
-    CHECK(file.valid());
+void test_result_moves(const Fixture& f) {
+    const std::string top = f.scope + "/report.txt";
+    const std::string nested = f.scope + "/sub/nested.txt";
+    const std::size_t before = open_descriptors();
+    {
+        // Move construction carries every field and leaves the source a Deny.
+        Result source = read_path(top, f.policy);
+        CHECK(consistent(source));
+        Result moved = std::move(source);
+        CHECK(consistent(moved));
+        CHECK(moved.decision() == Decision::Allow);
+        CHECK(moved.normalized_arguments().at("path") == top);
+        CHECK(moved.resource_labels().size() == 1);
+        CHECK(!moved.reason().empty());
+        CHECK(read_through(moved) == "report");
+        expect_moved_from(source);
+        CHECK(open_descriptors() == before + 1);
+
+        // Moving from a moved-from result stays a Deny.
+        const Result again = std::move(source);
+        CHECK(again.decision() == Decision::Deny && again.grant() == nullptr);
+
+        // Allow over Allow closes the descriptor that was replaced.
+        Result other = read_path(nested, f.policy);
+        CHECK(open_descriptors() == before + 2);
+        other = std::move(moved);
+        CHECK(open_descriptors() == before + 1);
+        CHECK(read_through(other) == "report");
+        expect_moved_from(moved);
+
+        // Self-move changes nothing.
+        Result& alias = other;
+        other = std::move(alias);
+        CHECK(consistent(other));
+        CHECK(read_through(other) == "report");
+
+        // Deny over Allow removes the grant and closes its descriptor.
+        Result denied = read_path(f.scope + "/missing", f.policy);
+        other = std::move(denied);
+        CHECK(consistent(other));
+        CHECK(other.decision() == Decision::Deny);
+        CHECK(other.reason() == UNIFORM);
+        CHECK(open_descriptors() == before);
+        expect_moved_from(denied);
+
+        // Allow can be moved back into a moved-from result.
+        denied = read_path(top, f.policy);
+        CHECK(consistent(denied));
+        CHECK(read_through(denied) == "report");
+    }
+    CHECK(open_descriptors() == before);
 }
 
 void test_symlinks(const Fixture& f) {
@@ -216,7 +306,8 @@ void test_symlinks(const Fixture& f) {
         f.scope + "/nonexistent.txt",      f.scope + "/sub",
         f.scope + "/link_to_outside_dir/secret.txt"};
     for (const std::string& path : causes) {
-        CHECK_MSG(read_path(path, f.policy).reason == UNIFORM, "uniform reason for " + path);
+        const aegis::AuthorizationResult result = read_path(path, f.policy);
+        CHECK_MSG(result.reason() == UNIFORM, "uniform reason for " + path);
     }
 
     // The scope directory itself, or a parent of it, being a symlink is refused.
@@ -282,11 +373,11 @@ void test_tool_names(const Fixture& f) {
         "db.query", "", "*", "filesystem.*"};
     for (const std::string& tool : not_enabled) {
         const aegis::AuthorizationResult result = authorize(tool, args, f.policy);
-        CHECK_MSG(result.decision == Decision::Deny, "tool must be denied: [" + tool + "]");
-        CHECK_MSG(result.reason == "tool is not enabled", "tool reason for [" + tool + "]");
-        CHECK_MSG(!result.grant.has_value(), "no grant for denied tool [" + tool + "]");
+        CHECK_MSG(result.decision() == Decision::Deny, "tool must be denied: [" + tool + "]");
+        CHECK_MSG(result.reason() == "tool is not enabled", "tool reason for [" + tool + "]");
+        CHECK_MSG(result.grant() == nullptr, "no grant for denied tool [" + tool + "]");
     }
-    CHECK(authorize("filesystem.read", args, f.policy).decision == Decision::Allow);
+    CHECK(authorize("filesystem.read", args, f.policy).decision() == Decision::Allow);
 }
 
 void test_argument_shapes(const Fixture& f) {
@@ -307,8 +398,8 @@ void test_argument_shapes(const Fixture& f) {
     };
     for (const nlohmann::json& arguments : bad) {
         const aegis::AuthorizationResult result = authorize("filesystem.read", arguments, f.policy);
-        CHECK_MSG(result.decision == Decision::Deny, "arguments must be denied: " + arguments.dump());
-        CHECK_MSG(!result.grant.has_value(), "no grant: " + arguments.dump());
+        CHECK_MSG(result.decision() == Decision::Deny, "arguments must be denied: " + arguments.dump());
+        CHECK_MSG(result.grant() == nullptr, "no grant: " + arguments.dump());
     }
 }
 
@@ -319,7 +410,7 @@ void test_directory_replacement() {
     const aegis::Policy policy = policy_for({scope});
 
     const aegis::AuthorizationResult before = read_path(scope + "/good.txt", policy);
-    REQUIRE(before.decision == Decision::Allow);
+    REQUIRE(before.decision() == Decision::Allow);
 
     // Rename the approved directory away and put an attacker's directory at the same name.
     fs::rename(scope, base + "/swap.moved");
@@ -353,7 +444,7 @@ void test_file_replacement_after_authorization() {
     {
         write_text(scope + "/f.txt", "authorized");
         const aegis::AuthorizationResult result = read_path(scope + "/f.txt", policy);
-        REQUIRE(result.decision == Decision::Allow);
+        REQUIRE(result.decision() == Decision::Allow);
 
         write_text(scope + "/other.txt", "substitute");
         fs::rename(scope + "/other.txt", scope + "/f.txt");
@@ -365,7 +456,7 @@ void test_file_replacement_after_authorization() {
     {
         write_text(scope + "/g.txt", "authorized");
         const aegis::AuthorizationResult result = read_path(scope + "/g.txt", policy);
-        REQUIRE(result.decision == Decision::Allow);
+        REQUIRE(result.decision() == Decision::Allow);
 
         fs::create_symlink(base + "/outside/secret.txt", scope + "/swap_link");
         fs::rename(scope + "/swap_link", scope + "/g.txt");
@@ -377,7 +468,7 @@ void test_file_replacement_after_authorization() {
     {
         write_text(scope + "/h.txt", "authorized");
         const aegis::AuthorizationResult result = read_path(scope + "/h.txt", policy);
-        REQUIRE(result.decision == Decision::Allow);
+        REQUIRE(result.decision() == Decision::Allow);
 
         CHECK(::mkfifo((scope + "/swap_fifo").c_str(), 0600) == 0);
         fs::rename(scope + "/swap_fifo", scope + "/h.txt");
@@ -389,7 +480,7 @@ void test_file_replacement_after_authorization() {
     {
         write_text(scope + "/d.txt", "authorized");
         const aegis::AuthorizationResult result = read_path(scope + "/d.txt", policy);
-        REQUIRE(result.decision == Decision::Allow);
+        REQUIRE(result.decision() == Decision::Allow);
 
         fs::create_directory(scope + "/swap_dir");
         fs::remove(scope + "/d.txt");
@@ -402,7 +493,7 @@ void test_file_replacement_after_authorization() {
     {
         write_text(scope + "/m.txt", "authorized");
         const aegis::AuthorizationResult result = read_path(scope + "/m.txt", policy);
-        REQUIRE(result.decision == Decision::Allow);
+        REQUIRE(result.decision() == Decision::Allow);
 
         fs::remove(scope + "/m.txt");
         CHECK(read_through(result) == "authorized");
@@ -426,9 +517,9 @@ void test_multiple_scopes() {
     write_text(c + "/other.txt", "other");
 
     const aegis::Policy policy = policy_for({a, b, c});
-    CHECK(read_path(a + "/top.txt", policy).decision == Decision::Allow);
-    CHECK(read_path(b + "/deep.txt", policy).decision == Decision::Allow);
-    CHECK(read_path(c + "/other.txt", policy).decision == Decision::Allow);
+    CHECK(read_path(a + "/top.txt", policy).decision() == Decision::Allow);
+    CHECK(read_path(b + "/deep.txt", policy).decision() == Decision::Allow);
+    CHECK(read_path(c + "/other.txt", policy).decision() == Decision::Allow);
     expect_deny(base + "/multi_cx/other.txt", policy, "prefix of a scope name is not inside it");
 
     // A scope whose identity no longer matches denies, even though another scope listed
@@ -439,10 +530,6 @@ void test_multiple_scopes() {
 }
 
 void test_defaults_and_directory_helpers() {
-    const aegis::AuthorizationResult fresh;
-    CHECK(fresh.decision == Decision::Deny);
-    CHECK(!fresh.grant.has_value());
-
     CHECK(aegis::is_clean_relative_path("a"));
     CHECK(aegis::is_clean_relative_path("a/b.txt"));
     CHECK(aegis::is_clean_relative_path(std::string(255, 'a')));
@@ -486,6 +573,11 @@ void test_defaults_and_directory_helpers() {
         aegis::open_regular_file(dir.get(), "report.txt", error);
     CHECK(file.valid());
 
+    // The descriptor that authorize_tool() retains comes from this function and
+    // must not leak across exec.
+    const int flags = ::fcntl(file.get(), F_GETFD);
+    CHECK(flags >= 0 && (flags & FD_CLOEXEC) != 0);
+
     CHECK(!aegis::open_regular_file(dir.get(), "../outside/secret.txt", error).valid());
     CHECK(error == EINVAL);
     CHECK(!aegis::open_regular_file(dir.get(), "/etc/passwd", error).valid());
@@ -505,10 +597,6 @@ void test_defaults_and_directory_helpers() {
 
     aegis::AllowedDir file_as_dir = identity_of(scope + "/report.txt");
     CHECK(!aegis::open_verified_directory(file_as_dir, untouched, error));
-
-    aegis::ReadGrant empty;
-    CHECK(!aegis::open_granted_file(empty, error).valid());
-    CHECK(error == EBADF);
 }
 
 }  // namespace
@@ -524,6 +612,7 @@ int main() {
     const Fixture f = make_fixture();
     test_original_behaviour(f);
     test_allow_returns_a_working_grant(f);
+    test_result_moves(f);
     test_symlinks(f);
     test_unsafe_targets(f);
     test_lexical_rejections(f);

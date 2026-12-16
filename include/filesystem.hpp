@@ -42,4 +42,10 @@ FsResult restrict_filesystem(
 // Applies the same restrictions to a temporary directory, denying /etc/passwd.
 FsResult restrict_filesystem(const char* dir);
 
+// Applies a Landlock ruleset with no allow rules: every handled filesystem access
+// is denied for new operations. Descriptors opened earlier stay usable.
+// Restricts only the calling thread and cannot be undone. Status values are as above;
+// applied is always empty.
+FsResult restrict_filesystem_empty();
+
 }

@@ -271,4 +271,48 @@ FsResult restrict_filesystem(const char* dir) {
     return result;
 }
 
+FsResult restrict_filesystem_empty() {
+    const int abi = query_abi();
+
+    if (abi < 0) {
+        const int error = errno;
+
+        if (error == ENOSYS || error == EOPNOTSUPP)
+            return unavailable(error);
+
+        return failed(error);
+    }
+
+    if (abi < REQUIRED_ABI)
+        return unavailable(EOPNOTSUPP);
+
+    landlock_ruleset_attr attr{};
+    attr.handled_access_fs = ABI5_FS_RIGHTS;
+    if (abi >= 9)
+        attr.handled_access_fs |= FS_RESOLVE_UNIX;
+
+    const int ruleset = static_cast<int>(
+        syscall(
+            __NR_landlock_create_ruleset,
+            &attr,
+            sizeof(attr),
+            0
+        )
+    );
+
+    if (ruleset < 0)
+        return failed(errno);
+
+    // No path-beneath rules are added. enforce() sets no_new_privs first.
+    // Read errno before close() can overwrite it.
+    const int error = enforce(ruleset) ? 0 : errno;
+
+    close(ruleset);
+
+    if (error)
+        return failed(error);
+
+    return {FsStatus::Applied, 0, {}};
+}
+
 } // namespace aegis

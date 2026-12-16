@@ -138,21 +138,4 @@ UniqueFd open_regular_file(int directory_fd, const std::string& relative,
     return file;
 }
 
-UniqueFd open_granted_file(const ReadGrant& grant, int& error) {
-    if (!grant.file.valid()) {
-        error = EBADF;
-        return UniqueFd();
-    }
-
-    const int duplicate =
-        ::fcntl(grant.file.get(), F_DUPFD_CLOEXEC, 0);
-    if (duplicate < 0) {
-        error = errno;
-        return UniqueFd();
-    }
-
-    error = 0;
-    return UniqueFd(duplicate);
-}
-
 }  // namespace aegis

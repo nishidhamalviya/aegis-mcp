@@ -9,8 +9,22 @@ namespace {
 constexpr std::size_t MAX_PATH_BYTES = 4096;
 constexpr std::size_t MAX_COMPONENT_BYTES = 255;
 
-AuthorizationResult deny(const std::string& reason) {
-    AuthorizationResult result;
+// What authorize_impl() decided. It deliberately cannot hold a ReadGrant: only
+// authorize_tool() may create one.
+struct InternalResult {
+    Decision decision = Decision::Deny;
+    nlohmann::json normalized_arguments = nlohmann::json::object();
+    std::vector<std::string> resource_labels;
+    std::string reason;
+
+    // Set only on Allow.
+    UniqueFd file;
+    std::string directory_path;
+    std::string relative_path;
+};
+
+InternalResult deny(const std::string& reason) {
+    InternalResult result;
     result.decision = Decision::Deny;
     result.reason = reason;
     return result;
@@ -65,7 +79,7 @@ bool lexically_below(
            path[directory.size()] == '/';
 }
 
-AuthorizationResult authorize_impl(
+InternalResult authorize_impl(
     const ToolRequest& request,
     const Policy& policy
 ) {
@@ -113,7 +127,7 @@ AuthorizationResult authorize_impl(
             return deny("target is not a regular file reachable inside a verified read-only scope");
         }
 
-        AuthorizationResult result;
+        InternalResult result;
         result.decision = Decision::Allow;
         result.normalized_arguments = {{"path", path}};
         result.resource_labels = {
@@ -121,11 +135,9 @@ AuthorizationResult authorize_impl(
         };
         result.reason = "target is a regular file inside a verified read-only scope";
 
-        ReadGrant grant;
-        grant.file = std::move(file);
-        grant.directory_path = directory.path;
-        grant.relative_path = relative;
-        result.grant = std::move(grant);
+        result.file = std::move(file);
+        result.directory_path = directory.path;
+        result.relative_path = relative;
         return result;
     }
 
@@ -142,11 +154,26 @@ AuthorizationResult authorize_tool(
     // the exception propagates to the caller: an exception is never an Allow, and
     // callers must treat it as a denial.
     try {
-        return authorize_impl(request, policy);
+        InternalResult internal = authorize_impl(request, policy);
+
+        if (internal.decision != Decision::Allow) {
+            return AuthorizationResult(std::move(internal.reason));
+        }
+
+        // An Allow without a descriptor would be a bug. Fail closed.
+        if (!internal.file.valid()) {
+            return AuthorizationResult(std::string("internal error"));
+        }
+
+        return AuthorizationResult(
+            ReadGrant(std::move(internal.file),
+                      std::move(internal.directory_path),
+                      std::move(internal.relative_path)),
+            std::move(internal.normalized_arguments),
+            std::move(internal.resource_labels),
+            std::move(internal.reason));
     } catch (...) {
-        AuthorizationResult result;
-        result.reason = "internal error";
-        return result;
+        return AuthorizationResult(std::string("internal error"));
     }
 }
 
