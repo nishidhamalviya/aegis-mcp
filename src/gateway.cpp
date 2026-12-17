@@ -86,9 +86,11 @@ bool Gateway::audit(SecurityEvent& event) noexcept {
 }
 
 GatewayResponse Gateway::reject(SecurityEvent& event, GatewayResponse response,
-                                GatewayStatus status, const std::string& reason) {
+                                GatewayStatus status, RejectionCode code,
+                                const std::string& reason) {
     event.decision = Decision::Deny;
     event.outcome = Outcome::Rejected;
+    event.rejection_code = code;
     const bool recorded = audit(event);
     response.status = recorded ? status : GatewayStatus::AuditFailure;
     response.reason = recorded ? reason : AUDIT_FAILED;
@@ -111,6 +113,7 @@ GatewayResponse Gateway::handle(const std::string& input) {
     if (!parse_tool_request(input, request, error)) {
         // Nothing from an unparsed request is trusted enough to log.
         return reject(event, std::move(response), GatewayStatus::InvalidRequest,
+                      RejectionCode::InvalidEnvelope,
                       printable(error.substr(0, MAX_REASON_BYTES)));
     }
 
@@ -128,19 +131,23 @@ GatewayResponse Gateway::handle(const std::string& input) {
             break;
         case RequestRegistry::Claim::Duplicate:
             return reject(event, std::move(response), GatewayStatus::DuplicateRequest,
+                          RejectionCode::DuplicateRequest,
                           "request_id has already been used");
         case RequestRegistry::Claim::Error:
             return reject(event, std::move(response), GatewayStatus::RegistryFailure,
+                          RejectionCode::RegistryFailure,
                           "request_id could not be recorded");
     }
 
     if (request.tool != "filesystem.read") {
-        return reject(event, std::move(response), GatewayStatus::Denied, "tool is not enabled");
+        return reject(event, std::move(response), GatewayStatus::Denied,
+                      RejectionCode::ToolNotEnabled, "tool is not enabled");
     }
 
     std::string path;
     if (!valid_read_arguments(request.arguments, path)) {
         return reject(event, std::move(response), GatewayStatus::InvalidRequest,
+                      RejectionCode::InvalidArguments,
                       "filesystem.read requires exactly one absolute path string: path");
     }
 
@@ -149,7 +156,7 @@ GatewayResponse Gateway::handle(const std::string& input) {
     if (grant == nullptr) {
         event.normalized_arguments = {{"path", path}};
         return reject(event, std::move(response), GatewayStatus::Denied,
-                      authorization.reason());
+                      RejectionCode::AuthorizationDenied, authorization.reason());
     }
 
     event.normalized_arguments = authorization.normalized_arguments();

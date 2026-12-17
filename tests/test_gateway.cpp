@@ -109,8 +109,17 @@ void test_rejections_never_execute() {
 
     CHECK(env.calls == 0);
     const auto seen = events(env.log);
-    CHECK(seen.size() == 8);
-    for (const auto& event : seen) CHECK(event.at("outcome") == "rejected");
+    REQUIRE(seen.size() == 8);
+    const std::vector<std::string> expected_codes = {
+        "invalid_envelope", "invalid_envelope",
+        "tool_not_enabled", "tool_not_enabled",
+        "invalid_arguments", "invalid_arguments",
+        "authorization_denied", "invalid_arguments"
+    };
+    for (std::size_t i = 0; i < seen.size(); ++i) {
+        CHECK(seen[i].at("outcome") == "rejected");
+        CHECK(seen[i].at("rejection_code") == expected_codes[i]);
+    }
     CHECK(!gateway.disabled());
 }
 
@@ -133,6 +142,13 @@ void test_duplicates_persist() {
           GatewayStatus::DuplicateRequest);
     CHECK(gateway.handle(request("r2", env.file)).status == GatewayStatus::DuplicateRequest);
     CHECK(env.calls == 1);
+
+    const auto seen = events(env.log);
+    REQUIRE(seen.size() == 6);
+    CHECK(seen[2].at("rejection_code") == "duplicate_request");
+    CHECK(seen[3].at("rejection_code") == "authorization_denied");
+    CHECK(seen[4].at("rejection_code") == "duplicate_request");
+    CHECK(seen[5].at("rejection_code") == "duplicate_request");
 }
 
 void test_pending_audit_failure_blocks_execution() {
@@ -231,6 +247,10 @@ void test_registry_requirements() {
     CHECK(gateway.handle(request("r1", env.file)).status == GatewayStatus::RegistryFailure);
     CHECK(env.calls == 0);
     CHECK(refused(env.state));
+    const auto seen = events(env.log);
+    REQUIRE(seen.size() == 1);
+    CHECK(seen[0].at("rejection_code") == "registry_failure");
+    REQUIRE(::chmod(env.state.c_str(), 0700) == 0);
 
     CHECK(aegis::inside_read_scope(env.policy, env.scope));
     CHECK(aegis::inside_read_scope(env.policy, env.scope + "/x"));

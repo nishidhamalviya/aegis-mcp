@@ -70,7 +70,7 @@ public:
 private:
     bool audit(SecurityEvent& event) noexcept;
     GatewayResponse reject(SecurityEvent& event, GatewayResponse response,
-                           GatewayStatus status, const std::string& reason);
+                           GatewayStatus status, RejectionCode code, const std::string& reason);
 
     const Policy policy_;
     EventRecorder& recorder_;

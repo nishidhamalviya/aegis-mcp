@@ -50,6 +50,7 @@ void test_defaults_fail_closed() {
     const nlohmann::json output = event;
     CHECK(output.at("decision") == "deny");
     CHECK(output.at("outcome") == "rejected");
+    CHECK(output.at("rejection_code").is_null());
 
     // A value outside the enum (memory corruption, a future version) must still read as
     // a denial, never as an allow.
@@ -82,7 +83,8 @@ void test_all_fields_round_trip() {
 
     const std::vector<std::string> keys = {
         "request_id", "agent_id", "tool", "normalized_arguments", "resource_labels",
-        "timestamp", "parent_context", "decision", "outcome", "correlation_id"};
+        "timestamp", "parent_context", "decision", "outcome", "correlation_id",
+        "rejection_code"};
     CHECK(first.size() == keys.size());
     for (const std::string& key : keys) CHECK_MSG(first.contains(key), "missing key " + key);
 
@@ -91,6 +93,10 @@ void test_all_fields_round_trip() {
     CHECK(first.at("parent_context").at("type") == "session");
     CHECK(first.at("parent_context").at("id") == "sess-7");
     CHECK(first.at("correlation_id") == "corr-9");
+    CHECK(first.at("rejection_code").is_null());
+
+    event.rejection_code = aegis::RejectionCode::AuthorizationDenied;
+    CHECK(nlohmann::json(event).at("rejection_code") == "authorization_denied");
 
     // One line, no matter what the strings contain.
     event.tool = "line1\nline2\r\t\"quoted\"\\";
