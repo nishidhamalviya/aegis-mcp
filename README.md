@@ -219,6 +219,12 @@ attribute set by root; neither exists yet. A log directly under `/tmp` is refuse
   separate subvolume) denies files on that mount.
 - Request identifiers must start with a letter or digit; a UTF-8 BOM is rejected.
 - `SecurityEvent` takes its timestamp when constructed, with one-second resolution.
+- The `aegis_gateway` control process is not itself sandboxed. Only the
+  filesystem-read worker receives the isolation controls described above.
+  Deployment must run the Gateway under a dedicated unprivileged service
+  identity with minimal filesystem access and no unrelated secrets, and expose
+  it to agents only through a controlled stdin/stdout or IPC boundary. This
+  repository does not currently enforce that deployment isolation.
 
 **Running the Milestone 4 tests.** Run as a normal user.
 

@@ -231,6 +231,7 @@ aegis_m4_test(tool_authorizer test_tool_authorizer 120
     src/read_capability.cpp
     src/read_executor.cpp
     src/filesystem.cpp)
+target_include_directories(test_tool_authorizer PRIVATE src)
 
 # Bounded file-read executor (pread() on a retained ReadGrant descriptor).
 aegis_m4_test(read_executor test_read_executor 120
@@ -239,6 +240,7 @@ aegis_m4_test(read_executor test_read_executor 120
     src/tool_authorizer.cpp
     src/read_capability.cpp
     src/filesystem.cpp)
+target_include_directories(test_read_executor PRIVATE src)
 
 # Gateway: the sources shared by the executable and its test.
 set(AEGIS_GATEWAY_SOURCES
@@ -271,6 +273,7 @@ target_link_libraries(aegis_gateway PRIVATE
 aegis_m4_test(gateway test_gateway 90
     tests/test_gateway.cpp
     ${AEGIS_GATEWAY_SOURCES})
+target_include_directories(test_gateway PRIVATE src)
 
 add_test(NAME gateway_cli COMMAND ${Python3_EXECUTABLE}
          ${CMAKE_CURRENT_SOURCE_DIR}/tests/gateway_cli.py $<TARGET_FILE:aegis_gateway>)

@@ -1,6 +1,6 @@
 // Gateway tests with injected executors, a real recorder, registry and authorizer.
 // Audit failures are forced by changing the log's mode, which the recorder refuses.
-#include "gateway.hpp"
+#include "gateway_internal.hpp"
 #include "test_check.hpp"
 
 #include <sys/stat.h>

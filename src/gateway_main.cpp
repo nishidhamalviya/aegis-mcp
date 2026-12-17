@@ -1,6 +1,6 @@
 // aegis_gateway: newline-delimited JSON requests on stdin, one JSON response per
 // line on stdout. Separate from the `sandbox` probe; this process is NOT sandboxed.
-#include "gateway.hpp"
+#include "gateway_internal.hpp"
 #include "isolated_read_executor.hpp"
 
 #include <nlohmann/json.hpp>

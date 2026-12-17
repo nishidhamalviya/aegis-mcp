@@ -1,4 +1,4 @@
-#include "gateway.hpp"
+#include "gateway_internal.hpp"
 
 #include "tool_authorizer.hpp"
 #include "tool_request.hpp"
