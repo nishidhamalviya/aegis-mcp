@@ -53,6 +53,8 @@ public:
 
 private:
     int fd_ = -1;
+    int parent_fd_ = -1;
+    std::string name_;
     std::atomic<bool> broken_{false};
     std::unique_ptr<std::mutex> mutex_;
 };

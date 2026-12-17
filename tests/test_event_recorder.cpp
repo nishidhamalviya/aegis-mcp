@@ -468,6 +468,24 @@ void test_log_changes_after_open_disable_the_recorder() {
         bool valid = false;
         CHECK(valid_ids(path, valid) == std::vector<std::string>{"before"} && valid);
     }
+    {
+        const std::string path = dir + "/replaced.log";
+        const std::string moved = dir + "/original.log";
+        aegis::EventRecorder recorder(path);
+        recorder.record(make_event("before"));
+
+        fs::rename(path, moved);
+        std::ofstream(path) << "";
+        CHECK(::chmod(path.c_str(), 0600) == 0);
+
+        bool threw = false;
+        try { recorder.record(make_event("after")); } catch (const std::exception&) { threw = true; }
+        CHECK(threw);
+        CHECK(recorder.failed());
+        bool valid = false;
+        CHECK(valid_ids(moved, valid) == std::vector<std::string>{"before"} && valid);
+        CHECK(slurp(path).empty());
+    }
 }
 
 void test_rejected_records_leave_the_log_intact() {

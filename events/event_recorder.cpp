@@ -229,25 +229,29 @@ EventRecorder::EventRecorder(const std::string& path)
     }
 
     fd_ = file.release();
+    parent_fd_ = parent.release();
+    name_ = std::move(name);
 }
 
 EventRecorder::~EventRecorder() {
-    if (fd_ >= 0) {
-        ::close(fd_);
-    }
+    if (fd_ >= 0) ::close(fd_);
+    if (parent_fd_ >= 0) ::close(parent_fd_);
 }
 
 EventRecorder::EventRecorder(EventRecorder&& other) noexcept
     : fd_(std::exchange(other.fd_, -1)),
+      parent_fd_(std::exchange(other.parent_fd_, -1)),
+      name_(std::move(other.name_)),
       broken_(other.broken_.exchange(false, std::memory_order_acq_rel)),
       mutex_(std::move(other.mutex_)) {}
 
 EventRecorder& EventRecorder::operator=(EventRecorder&& other) noexcept {
     if (this != &other) {
-        if (fd_ >= 0) {
-            ::close(fd_);
-        }
+        if (fd_ >= 0) ::close(fd_);
+        if (parent_fd_ >= 0) ::close(parent_fd_);
         fd_ = std::exchange(other.fd_, -1);
+        parent_fd_ = std::exchange(other.parent_fd_, -1);
+        name_ = std::move(other.name_);
         broken_.store(
             other.broken_.exchange(false, std::memory_order_acq_rel),
             std::memory_order_release);
@@ -286,6 +290,21 @@ void EventRecorder::record(const SecurityEvent& event) {
         broken_.store(true, std::memory_order_release);
         throw std::runtime_error(
             "Event log no longer satisfies its ownership, permission or link-count requirements");
+    }
+
+    // Ensure the configured directory entry still names the opened log inode.
+    struct stat named {};
+    if (parent_fd_ < 0 ||
+        ::fstatat(parent_fd_, name_.c_str(), &named, AT_SYMLINK_NOFOLLOW) < 0) {
+        const int error = parent_fd_ < 0 ? EBADF : errno;
+        broken_.store(true, std::memory_order_release);
+        throw_errno(error, "Cannot verify event log path");
+    }
+    if (!S_ISREG(named.st_mode) || named.st_dev != before.st_dev ||
+        named.st_ino != before.st_ino) {
+        broken_.store(true, std::memory_order_release);
+        throw std::runtime_error(
+            "Event log path no longer refers to the opened log file; recorder disabled");
     }
 
     // Another recorder may have left a partial record after an unrecoverable
