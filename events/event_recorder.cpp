@@ -288,6 +288,27 @@ void EventRecorder::record(const SecurityEvent& event) {
             "Event log no longer satisfies its ownership, permission or link-count requirements");
     }
 
+    // Another recorder may have left a partial record after an unrecoverable
+    // write failure. Check the tail under the inter-process file lock.
+    if (before.st_size > 0) {
+        char last_byte = '\0';
+        ssize_t result;
+        do {
+            result = ::pread(fd_, &last_byte, 1, before.st_size - 1);
+        } while (result < 0 && errno == EINTR);
+
+        if (result < 0) {
+            const int error = errno;
+            broken_.store(true, std::memory_order_release);
+            throw_errno(error, "Cannot inspect event log tail");
+        }
+        if (result != 1 || last_byte != '\n') {
+            broken_.store(true, std::memory_order_release);
+            throw std::runtime_error(
+                "Event log ends with an incomplete record; recorder disabled");
+        }
+    }
+
     std::size_t written = 0;
     int failure = 0;
 

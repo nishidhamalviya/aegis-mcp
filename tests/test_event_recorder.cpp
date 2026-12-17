@@ -692,6 +692,9 @@ void test_unrecoverable_partial_write_disables_the_recorder() {
     aegis::EventRecorder recorder(path);
     recorder.record(make_event("kept"));
 
+    // This recorder is already open when the first recorder damages the log.
+    aegis::EventRecorder stale_recorder(path);
+
     hook::reset();
     hook::mode = hook::FailAfterBudget;
     hook::budget = 100;
@@ -702,9 +705,14 @@ void test_unrecoverable_partial_write_disables_the_recorder() {
     CHECK_MSG(recorder.failed(), "a log with an unremovable partial record must be closed to writers");
     const std::string damaged = slurp(path);
     CHECK(throws_on_record(recorder, make_event("must-not-follow-damage")));
-    CHECK(slurp(path) == damaged);  // nothing was appended after the damage
+    CHECK(slurp(path) == damaged);
 
-    // And a new recorder refuses the damaged log instead of appending to it.
+    // An already-open recorder must detect the incomplete tail before appending.
+    CHECK(throws_on_record(stale_recorder, make_event("stale-writer")));
+    CHECK(stale_recorder.failed());
+    CHECK(slurp(path) == damaged);
+
+    // A newly opened recorder also refuses the damaged log.
     expect_open_fails(path, "log that ends in a partial record");
 }
 
