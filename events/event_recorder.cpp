@@ -94,6 +94,20 @@ bool sync_data(int fd) {
     return true;
 }
 
+bool sync_file(int fd) {
+    while (::fsync(fd) < 0) {
+        if (errno != EINTR) return false;
+    }
+    return true;
+}
+
+bool sync_directory(int fd) {
+    while (::fsync(fd) < 0) {
+        if (errno != EINTR) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 EventRecorder::EventRecorder(const std::string& path)
@@ -118,6 +132,14 @@ EventRecorder::EventRecorder(const std::string& path)
         throw std::runtime_error(
             "Event log directory must be owned by the current user and not writable by "
             "group or others");
+    }
+
+    // O_PATH descriptors cannot be fsync()ed. Obtain a readable descriptor
+    // for synchronizing the directory entry after opening or creating the log.
+    UniqueFd sync_parent(::openat(
+        parent.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!sync_parent.valid()) {
+        throw_errno(errno, "Cannot open event log directory for synchronization");
     }
 
     // O_NONBLOCK: never wait for a FIFO peer. O_NOCTTY: a terminal must not become ours.
@@ -190,6 +212,15 @@ EventRecorder::EventRecorder(const std::string& path)
                     "refusing to append until it is inspected");
             }
         }
+    }
+
+    // Persist file metadata (including mode) before persisting its directory entry.
+    if (!sync_file(file.get())) {
+        throw_errno(errno, "Cannot synchronize event log file");
+    }
+    // Do this on every startup so a previous failed directory sync can be retried.
+    if (!sync_directory(sync_parent.get())) {
+        throw_errno(errno, "Cannot synchronize event log directory");
     }
 
     const int status = ::fcntl(file.get(), F_GETFL);

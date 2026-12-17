@@ -185,9 +185,10 @@ default-deny filter and needs a human design review.
 **Event recorder guarantees.** One JSON object per line. The log must be a regular
 file owned by the current user, mode 0600, one hard link, in a directory owned by the
 current user and not group/world-writable, reached without symlinks; opening never
-blocks on FIFOs or devices. `record()` returns only after the whole line is written and
-`fdatasync` succeeded. After a partial write, the recorder truncates the
-partial record and synchronizes that rollback before remaining usable. If truncation
+blocks on FIFOs or devices. At startup, the recorder synchronizes the log file
+and its parent directory. Each `record()` returns only after the whole line is
+written and `fdatasync` succeeds. After a partial write, the recorder truncates
+the partial record and synchronizes that rollback before remaining usable. If truncation
 or rollback synchronization fails, it disables itself. If synchronization of a
 complete record fails, that record's persistence is indeterminate and the recorder
 also disables itself. Writers are serialized (mutex and `flock`). A log whose last record is incomplete is refused at open. **This is not

@@ -41,8 +41,14 @@ std::atomic<int> mode{Normal};
 std::atomic<long> budget{0};           // bytes still allowed in FailAfterBudget mode
 std::atomic<long> calls{0};
 std::atomic<int> sync_calls{0};
+std::atomic<int> directory_sync_calls{0};
+std::atomic<int> file_sync_calls{0};
+std::atomic<int> fsync_sequence{0};
+std::atomic<int> file_sync_order{0};
+std::atomic<int> directory_sync_order{0};
 std::atomic<int> truncate_calls{0};
 std::atomic<bool> fail_sync{false};
+std::atomic<bool> fail_directory_sync{false};
 std::atomic<bool> fail_truncate{false};
 
 bool is_regular_file(int fd) {
@@ -52,8 +58,11 @@ bool is_regular_file(int fd) {
 }
 
 void reset() {
-    mode = Normal; budget = 0; calls = 0; sync_calls = 0; truncate_calls = 0;
-    fail_sync = false; fail_truncate = false;
+    mode = Normal; budget = 0; calls = 0; sync_calls = 0;
+    directory_sync_calls = 0; file_sync_calls = 0;
+    fsync_sequence = 0; file_sync_order = 0; directory_sync_order = 0;
+    truncate_calls = 0;
+    fail_sync = false; fail_directory_sync = false; fail_truncate = false;
 }
 }  // namespace hook
 
@@ -84,6 +93,27 @@ extern "C" ssize_t write(int fd, const void* buffer, size_t count) {
             return 0;
     }
     return real(fd, buffer, count);
+}
+
+extern "C" int fsync(int fd) {
+    using Fn = int (*)(int);
+    static Fn real = reinterpret_cast<Fn>(dlsym(RTLD_NEXT, "fsync"));
+
+    struct stat info {};
+    if (::fstat(fd, &info) == 0) {
+        if (S_ISDIR(info.st_mode)) {
+            ++hook::directory_sync_calls;
+            hook::directory_sync_order = ++hook::fsync_sequence;
+            if (hook::fail_directory_sync.load()) {
+                errno = EIO;
+                return -1;
+            }
+        } else if (S_ISREG(info.st_mode)) {
+            ++hook::file_sync_calls;
+            hook::file_sync_order = ++hook::fsync_sequence;
+        }
+    }
+    return real(fd);
 }
 
 extern "C" int fdatasync(int fd) {
@@ -361,6 +391,33 @@ void test_existing_file_requirements() {
     std::ofstream(good) << "";
     ::chmod(good.c_str(), 0600);
     CHECK(opens(good));
+}
+
+void test_directory_entry_must_be_synchronized() {
+    const std::string dir = fresh_dir("directory_sync");
+    const std::string path = dir + "/events.log";
+
+    hook::reset();
+    hook::fail_directory_sync = true;
+    expect_open_fails(path, "directory synchronization failure");
+    CHECK_MSG(hook::file_sync_calls.load() == 1,
+              "startup must synchronize the log file");
+    CHECK_MSG(hook::directory_sync_calls.load() == 1,
+              "startup must synchronize the parent directory");
+    CHECK(hook::file_sync_order.load() < hook::directory_sync_order.load());
+    CHECK(fs::exists(path));
+
+    // A later startup retries the directory synchronization and succeeds.
+    hook::reset();
+    {
+        aegis::EventRecorder recorder(path);
+        CHECK(!recorder.failed());
+        recorder.record(make_event("directory-sync-retry"));
+    }
+    CHECK(hook::file_sync_calls.load() == 1);
+    CHECK(hook::directory_sync_calls.load() == 1);
+    CHECK(hook::file_sync_order.load() < hook::directory_sync_order.load());
+    hook::reset();
 }
 
 void test_incomplete_tail_is_refused() {
@@ -809,6 +866,7 @@ int main() {
     test_file_types_never_block();
     test_parent_directory_trust();
     test_existing_file_requirements();
+    test_directory_entry_must_be_synchronized();
     test_incomplete_tail_is_refused();
     test_log_changes_after_open_disable_the_recorder();
     test_rejected_records_leave_the_log_intact();
