@@ -88,16 +88,24 @@ struct CleanupResult {
 CleanupResult terminate_and_reap(pid_t child, int pidfd) {
     CleanupResult result;
 
-    if (signal_pidfd(pidfd, SIGKILL)) {
-        result.signalled = true;
-    } else {
-        const int signal_error = errno;
-        if (signal_error != ESRCH) {
-            if (::kill(child, SIGKILL) == 0) {
-                result.signalled = true;
-            } else if (errno != ESRCH) {
-                result.error = errno;
+    if (pidfd >= 0) {
+        if (signal_pidfd(pidfd, SIGKILL)) {
+            result.signalled = true;
+        } else {
+            const int signal_error = errno;
+            if (signal_error != ESRCH) {
+                if (::kill(child, SIGKILL) == 0) {
+                    result.signalled = true;
+                } else if (errno != ESRCH) {
+                    result.error = errno;
+                }
             }
+        }
+    } else {
+        if (::kill(child, SIGKILL) == 0) {
+            result.signalled = true;
+        } else if (errno != ESRCH) {
+            result.error = errno;
         }
     }
 
@@ -105,13 +113,16 @@ CleanupResult terminate_and_reap(pid_t child, int pidfd) {
         std::chrono::steady_clock::now() + std::chrono::seconds(1);
 
     for (;;) {
-        pollfd monitor{pidfd, POLLIN, 0};
-        const int rc = ::poll(&monitor, 1, 0);
+        if (pidfd >= 0) {
+            pollfd monitor{pidfd, POLLIN, 0};
+            const int rc = ::poll(&monitor, 1, 0);
 
-        if (rc > 0 && (monitor.revents & (POLLIN | POLLHUP | POLLERR))) {
-            result.exited = true;
-        } else if (rc < 0 && errno != EINTR && result.error == 0) {
-            result.error = errno;
+            if (rc > 0 &&
+                (monitor.revents & (POLLIN | POLLHUP | POLLERR))) {
+                result.exited = true;
+            } else if (rc < 0 && errno != EINTR && result.error == 0) {
+                result.error = errno;
+            }
         }
 
         pid_t waited;
@@ -378,24 +389,13 @@ ReadResult isolated_read_bounded(const ReadGrant& grant) {
     if (supervisor_pidfd < 0) {
         const int saved_errno = errno;
 
-        if (::kill(child, SIGKILL) < 0 && errno != ESRCH) {
-            // Preserve the original pidfd_open() failure as the primary error.
-        }
-
-        // Bounded reap attempt; never block indefinitely.
-        const auto cleanup_deadline =
-            std::chrono::steady_clock::now() + std::chrono::seconds(1);
-        for (;;) {
-            const pid_t waited = ::waitpid(child, nullptr, WNOHANG);
-            if (waited == child || (waited < 0 && errno == ECHILD)) break;
-            if (waited < 0 && errno != EINTR) break;
-            if (std::chrono::steady_clock::now() >= cleanup_deadline) break;
-            ::poll(nullptr, 0, 10);
-        }
+        const CleanupResult cleanup = terminate_and_reap(child, -1);
 
         ::close(pipefd[0]);
         failure.error = saved_errno;
-        failure.error_message = "cannot monitor isolation supervisor";
+        failure.error_message = cleanup.reaped
+            ? "cannot monitor isolation supervisor"
+            : "cannot monitor isolation supervisor; cleanup incomplete";
         return failure;
     }
 
@@ -429,6 +429,7 @@ ReadResult isolated_read_bounded(const ReadGrant& grant) {
     bool supervisor_exited = false;
     bool protocol_error = false;
     bool timed_out = false;
+    bool cleanup_incomplete = false;
     int status = 0;
 
     auto stop_supervisor = [&]() {
@@ -440,6 +441,7 @@ ReadResult isolated_read_bounded(const ReadGrant& grant) {
         if (cleanup.reaped) {
             status = cleanup.status;
         } else {
+            cleanup_incomplete = true;
             protocol_error = true;
             if (cleanup.error != 0) {
                 failure.error = cleanup.error;
@@ -538,7 +540,9 @@ ReadResult isolated_read_bounded(const ReadGrant& grant) {
 
     if (timed_out) {
         failure.error = ETIMEDOUT;
-        failure.error_message = "isolated worker timed out";
+        failure.error_message = cleanup_incomplete
+            ? "isolated worker timed out; supervisor cleanup incomplete"
+            : "isolated worker timed out";
         return failure;
     }
 
@@ -548,8 +552,9 @@ ReadResult isolated_read_bounded(const ReadGrant& grant) {
         if (failure.error == 0 || failure.error == EPERM) {
             failure.error = EIO;
         }
-        failure.error_message =
-            "isolated worker failed or returned an invalid response";
+        failure.error_message = cleanup_incomplete
+            ? "isolated worker failed or returned an invalid response; supervisor cleanup incomplete"
+            : "isolated worker failed or returned an invalid response";
         return failure;
     }
 

@@ -35,8 +35,9 @@ struct GatewayResponse {
 
 // One executor per enabled tool. Tests inject their own.
 //
-// An executor receives the grant, never a path. Only read_bounded() can use the
-// grant's descriptor. An executor must not call back into the Gateway.
+// An executor receives the grant, never a path. The production filesystem
+// executor uses isolated_read_bounded(); its worker reads the descriptor through
+// read_bounded(). An executor must not call back into the Gateway.
 struct ToolExecutors {
     std::function<ReadResult(const ReadGrant&)> filesystem_read;
 };

@@ -117,6 +117,11 @@ private:
 // Renaming, unlinking or replacing the pathname cannot redirect an existing grant.
 // All failures to resolve return one uniform reason, so a denial does not reveal
 // whether a name exists.
+//
+// Security boundary: this standalone function performs authorization only. It does
+// not record an audit event or enforce audit-before-execution. Applications that
+// require the Gateway's durable audit guarantee must not use this function as a
+// substitute for Gateway::handle().
 [[nodiscard]] AuthorizationResult authorize_tool(
     const ToolRequest& request,
     const Policy& policy

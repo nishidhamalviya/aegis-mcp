@@ -157,12 +157,21 @@ namespace must be PID 1 and differ from the original namespace.
 Probed: getppid, openat, socket, dup, write to fd 3, clone.
 Not tested: external network traffic, partial namespace failure, other architectures.
 
-## Milestone 4 components (tested, not integrated)
-The tool request parser, tool authorizer and security event recorder are built and
-tested by CTest. **They are not linked into `sandbox`, and no tool runs.** There is
-no Tool Gateway yet; `shell.run` and `database.query` are denied because the
-authorizer only knows `filesystem.read`. The sandbox layers above (seccomp, Landlock,
-namespaces, rlimits) are unchanged and remain independently effective.
+## Milestone 4 components and Gateway
+The tool request parser, authorizer, security event recorder and Tool Gateway are
+built and tested by CTest. The separate `aegis_gateway` executable provides the
+production request-dispatch path; these components are **not linked into `sandbox`**.
+The Gateway currently supports `filesystem.read`; `shell.run` and `database.query`
+remain denied. The sandbox layers above (seccomp, Landlock, namespaces, rlimits)
+are unchanged and remain independently effective.
+
+**The Gateway owns the audit-before-execution invariant.** Its request flow claims
+the request ID, validates and authorizes the request, durably records a Pending
+event, and only then invokes the executor. If the Pending event cannot be recorded,
+the executor is not called. If recording the outcome fails, the result is withheld.
+Callers requiring this guarantee must submit requests through `Gateway::handle()`
+or the `aegis_gateway` executable; they must not bypass the Gateway and invoke the
+authorization or read functions directly.
 
 **Authorization and execution are separate.** `authorize_tool()` never reads file
 contents. An Allow means "this was a regular file reachable from a verified policy
@@ -170,17 +179,16 @@ directory without symlinks, `..` or mount crossings, at this moment", and it car
 `ReadGrant`: a close-on-exec, read-only descriptor for the exact regular file
 that was opened and verified during authorization. It also retains directory and
 relative-path strings for audit labels only; those strings are not permissions.
-The executor calls `open_granted_file(grant)`, which duplicates the retained file
-descriptor with close-on-exec semantics. It does not resolve the pathname again.
+The production executor forks an isolation supervisor, which launches a worker.
+The worker uses the already-opened descriptor retained by the grant; it does not
+reopen the pathname. Before reading, the worker verifies PID and network isolation,
+closes unneeded file descriptors, applies resource limits, restricts filesystem
+access, and installs a default-deny seccomp filter. That filter permits `pread64()`
+only on the authorized file descriptor and `write()` only on the response pipe.
+The worker reads through `read_bounded()` and returns a bounded binary response.
 Renaming, unlinking or replacing the pathname therefore does not redirect an
 existing grant to a different file. Denials share one reason, so they do not reveal
 whether a name exists.
-
-**Interface a future worker needs (not implemented).** The supervisor, which holds the
-grant, opens the file and passes only the resulting descriptor to the worker. The
-worker must never receive the grant, the directory descriptor or a path. Doing that
-requires a seccomp allowance for reading that one descriptor, which changes the
-default-deny filter and needs a human design review.
 
 **Event recorder guarantees.** One JSON object per line. The log must be a regular
 file owned by the current user, mode 0600, one hard link, in a directory owned by the
@@ -197,9 +205,11 @@ Detecting that needs a hash chain anchored outside the file, or an append-only
 attribute set by root; neither exists yet. A log directly under `/tmp` is refused.
 
 **Known limitations.**
-- The recorder is not wired into the authorizer: nothing yet forces "record, then
-  execute". A caller must treat any exception from `authorize_tool` or `record` as a
-  denial.
+- The audit-before-execution guarantee belongs to the Gateway, not to the standalone
+  authorization or read APIs. Direct calls to `authorize_tool()`, `read_bounded()`
+  or `isolated_read_bounded()` do not create or verify a durable Pending audit event.
+  Applications requiring audited execution must route requests through
+  `Gateway::handle()` and must not expose a bypass around that dispatch path.
 - A grant retains the already-opened authorized file descriptor. Renaming or replacing
   its pathname does not redirect the existing grant; new requests against a replaced
   policy directory are denied.

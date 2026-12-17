@@ -176,8 +176,15 @@ GatewayResponse Gateway::handle(const std::string& input) {
     } catch (...) {
         result = ReadResult{};
     }
-    // The bound holds for any executor, not only read_bounded().
-    const bool succeeded = result.ok && result.content.size() <= MAX_READ_BYTES;
+    // Enforce the ReadResult contract at the Gateway boundary, regardless
+    // of which executor implementation is injected.
+    const bool succeeded =
+        result.ok &&
+        result.error == 0 &&
+        result.error_message.empty() &&
+        result.content.size() <= MAX_READ_BYTES &&
+        (!result.truncated || result.content.size() == MAX_READ_BYTES);
+
 
     event.outcome = succeeded ? Outcome::Success : Outcome::Failure;
     if (!audit(event)) {

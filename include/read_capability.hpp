@@ -15,6 +15,8 @@ struct ToolRequest;
 class ReadGrant;
 
 // Production executor: reads through the authorized descriptor in an isolated worker.
+// This function enforces the isolated read path, not Gateway audit ordering. Direct
+// callers do not create or verify a durable Pending audit event.
 [[nodiscard]] ReadResult isolated_read_bounded(const ReadGrant& grant);
 
 // Declared here so that ReadGrant can befriend exactly these two functions.
@@ -22,13 +24,16 @@ class ReadGrant;
                                                  const Policy& policy);
 [[nodiscard]] ReadResult read_bounded(const ReadGrant& grant);
 
-// Permission to read exactly one already-opened regular file.
+// Permission to read exactly one already-opened regular file. This capability
+// enforces descriptor-based filesystem access; it is not proof of audit approval
+// and does not itself require a Gateway Pending event.
 //
-// Only authorize_tool() can create a grant from a descriptor, and only
-// read_bounded() can use that descriptor. Move-only: a moved-from grant holds no
-// descriptor, so reading through it fails with EBADF. The descriptor refers to
-// the file authorized, even if its pathname is subsequently renamed, unlinked
-// or replaced.
+// Only authorize_tool() can create a grant from a descriptor.
+// read_bounded() performs file-content reads; isolated_read_bounded() obtains the
+// descriptor to pass it into the isolated worker. Move-only: a moved-from grant
+// holds no descriptor, so reading through it fails with EBADF. The descriptor
+// refers to the file authorized, even if its pathname is subsequently renamed,
+// unlinked or replaced.
 class ReadGrant {
 public:
     ReadGrant() = delete;

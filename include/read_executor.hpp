@@ -45,6 +45,11 @@ struct ReadResult {
 //   read so far and returns a failure.
 // - Memory use is bounded by MAX_READ_BYTES + 1, whatever the file's size.
 //
+// Security boundary: this standalone read function does not record or verify a
+// durable Pending audit event. Audited tool execution must be dispatched through
+// Gateway::handle(); possession of a ReadGrant alone does not establish that the
+// Gateway's audit-before-execution sequence was followed.
+//
 // Snapshot caveat: an already-open descriptor pins the inode, so renaming,
 // unlinking or replacing the pathname cannot redirect this read to another
 // file. It does NOT freeze the file's contents. If another process writes to or

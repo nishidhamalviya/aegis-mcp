@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -194,24 +195,74 @@ void test_bad_executors() {
     aegis::EventRecorder recorder(env.log);
     aegis::RequestRegistry registry(env.state);
     int mode = 0;
+
     aegis::Gateway gateway(env.policy, recorder, registry,
                            {[&](const aegis::ReadGrant&) -> aegis::ReadResult {
-                               if (mode == 0) throw std::runtime_error("boom");
                                aegis::ReadResult result;
-                               result.ok = mode == 1;
-                               result.content.assign(
-                                   mode == 1 ? aegis::MAX_READ_BYTES + 1 : 4, 'x');
+                               switch (mode) {
+                                   case 0:
+                                       throw std::runtime_error("boom");
+                                   case 1: // Oversized success.
+                                       result.ok = true;
+                                       result.content.assign(aegis::MAX_READ_BYTES + 1, 'x');
+                                       return result;
+                                   case 2: // Failure with content.
+                                       result.error = EIO;
+                                       result.error_message = "read failed";
+                                       result.content = "bad";
+                                       return result;
+                                   case 3: // Success with errno.
+                                       result.ok = true;
+                                       result.error = EIO;
+                                       result.content = "data";
+                                       return result;
+                                   case 4: // Success with error message.
+                                       result.ok = true;
+                                       result.error_message = "unexpected";
+                                       result.content = "data";
+                                       return result;
+                                   case 5: // Truncated but shorter than the limit.
+                                       result.ok = true;
+                                       result.truncated = true;
+                                       result.content = "short";
+                                       return result;
+                                   case 6: // Valid failure.
+                                       result.error = EIO;
+                                       result.error_message = "read failed";
+                                       return result;
+                                   case 7: // Valid success.
+                                       result.ok = true;
+                                       result.content = "valid";
+                                       return result;
+                               }
                                return result;
                            }});
-    for (mode = 0; mode < 3; ++mode) {
+
+    for (mode = 0; mode < 6; ++mode) {
         const auto response =
-            gateway.handle(request("r" + std::to_string(mode), env.file));
+            gateway.handle(request("bad" + std::to_string(mode), env.file));
         CHECK(response.status == GatewayStatus::ExecutionFailed);
         CHECK(response.content.empty());
     }
+
+    const auto valid_failure =
+        gateway.handle(request("valid-failure", env.file));
+    CHECK(valid_failure.status == GatewayStatus::ExecutionFailed);
+    CHECK(valid_failure.content.empty());
+
+    mode = 7;
+    const auto valid_success =
+        gateway.handle(request("valid-success", env.file));
+    CHECK(valid_success.status == GatewayStatus::Success);
+    CHECK(valid_success.content == "valid");
+    CHECK(!valid_success.truncated);
+
     const auto seen = events(env.log);
-    REQUIRE(seen.size() == 6);
-    CHECK(seen[5].at("outcome") == "failure");
+    REQUIRE(seen.size() == 16);
+    for (std::size_t i = 1; i < seen.size(); i += 2) {
+        CHECK(seen[i].at("outcome") ==
+              (i == 15 ? "success" : "failure"));
+    }
 
     bool threw = false;
     try {
