@@ -22,8 +22,9 @@ namespace aegis {
 //    synchronization fails, the recorder disables itself.
 //  * If fdatasync() fails, the record's persistence is indeterminate: it may
 //    remain in the log. The recorder disables itself and accepts no later records.
-//  * Writers are serialized (mutex between threads, flock between cooperating
-//    processes).
+//  * Exactly one cooperating recorder may own a log at a time. The non-blocking
+//    exclusive flock is held for the descriptor's lifetime. Threads sharing that
+//    recorder are serialized by its mutex.
 //  * A log whose last byte is not a newline is refused at open.
 //
 // Not guaranteed: tamper-proofing. The same user or root can edit, truncate or

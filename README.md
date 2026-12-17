@@ -199,7 +199,7 @@ written and `fdatasync` succeeds. After a partial write, the recorder truncates
 the partial record and synchronizes that rollback before remaining usable. If truncation
 or rollback synchronization fails, it disables itself. If synchronization of a
 complete record fails, that record's persistence is indeterminate and the recorder
-also disables itself. Writers are serialized (mutex and `flock`). A log whose last record is incomplete is refused at open. **This is not
+also disables itself. Exactly one cooperating recorder may own a log at a time: a non-blocking exclusive `flock` is held for the descriptor's lifetime, while a mutex serializes threads sharing that recorder. A log whose last record is incomplete is refused at open. **This is not
 tamper-proofing:** the same user or root can edit, truncate or replace the file.
 Detecting that needs a hash chain anchored outside the file, or an append-only
 attribute set by root; neither exists yet. A log directly under `/tmp` is refused.

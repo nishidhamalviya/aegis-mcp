@@ -198,6 +198,21 @@ void expect_open_fails(const std::string& path, const std::string& what) {
     CHECK_MSG(!ok, "constructor must reject: " + what);
 }
 
+void test_exclusive_lifetime_lock() {
+    const std::string dir = fresh_dir("exclusive_lock");
+    const std::string path = dir + "/events.log";
+
+    {
+        aegis::EventRecorder owner(path);
+        CHECK(!owner.failed());
+        owner.record(make_event("owner-record"));
+        expect_open_fails(path, "a log already owned after its first record");
+    }
+
+    // Destruction closes the descriptor and releases the lifetime lock.
+    CHECK(opens(path));
+}
+
 void test_basic_and_original_behaviour() {
     const std::string dir = fresh_dir("basic");
     const std::string path = dir + "/events.log";
@@ -710,9 +725,6 @@ void test_unrecoverable_partial_write_disables_the_recorder() {
     aegis::EventRecorder recorder(path);
     recorder.record(make_event("kept"));
 
-    // This recorder is already open when the first recorder damages the log.
-    aegis::EventRecorder stale_recorder(path);
-
     hook::reset();
     hook::mode = hook::FailAfterBudget;
     hook::budget = 100;
@@ -725,51 +737,47 @@ void test_unrecoverable_partial_write_disables_the_recorder() {
     CHECK(throws_on_record(recorder, make_event("must-not-follow-damage")));
     CHECK(slurp(path) == damaged);
 
-    // An already-open recorder must detect the incomplete tail before appending.
-    CHECK(throws_on_record(stale_recorder, make_event("stale-writer")));
-    CHECK(stale_recorder.failed());
-    CHECK(slurp(path) == damaged);
-
     // A newly opened recorder also refuses the damaged log.
     expect_open_fails(path, "log that ends in a partial record");
 }
 
 void test_writers_do_not_interleave() {
-    constexpr int PROCESSES = 4, PER_PROCESS = 6;
     const std::string dir = fresh_dir("processes");
     const std::string path = dir + "/events.log";
-    { aegis::EventRecorder create(path); }
 
-    // Every write() moves at most 13 bytes, so a writer without proper serialization
-    // would interleave with the others: the hook makes lock bugs visible.
     hook::reset();
     hook::mode = hook::ShortWrites;
 
-    // Processes first: fork before any thread exists.
-    std::vector<pid_t> children;
-    for (int p = 0; p < PROCESSES; ++p) {
-        const pid_t pid = ::fork();
-        REQUIRE(pid >= 0);
-        if (pid == 0) {
-            int code = 0;
+    // A second process must fail to open the log while its owner is alive.
+    {
+        aegis::EventRecorder owner(path);
+        const pid_t child = ::fork();
+        REQUIRE(child >= 0);
+        if (child == 0) {
             try {
-                aegis::EventRecorder recorder(path);
-                for (int i = 0; i < PER_PROCESS; ++i)
-                    recorder.record(make_event("p" + std::to_string(p) + "-" + std::to_string(i), 2000));
-            } catch (...) { code = 1; }
-            ::_exit(code);
+                aegis::EventRecorder contender(path);
+                ::_exit(1);
+            } catch (...) {
+                ::_exit(0);
+            }
         }
-        children.push_back(pid);
-    }
-    for (pid_t pid : children) {
+
         int status = 0;
-        REQUIRE(::waitpid(pid, &status, 0) == pid);
+        REQUIRE(::waitpid(child, &status, 0) == child);
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        owner.record(make_event("owner-process", 2000));
     }
+
+    // Once the owner exits, a new recorder can acquire the log.
+    {
+        aegis::EventRecorder reopened(path);
+        reopened.record(make_event("after-owner", 2000));
+    }
+
     bool valid = false;
     std::vector<std::string> ids = valid_ids(path, valid);
-    CHECK_MSG(valid, "every line written by concurrent processes must be a complete record");
-    CHECK(ids.size() == static_cast<std::size_t>(PROCESSES * PER_PROCESS));
+    CHECK_MSG(valid, "records before and after lock release must be complete");
+    CHECK(ids.size() == 2);
     CHECK(std::set<std::string>(ids.begin(), ids.end()).size() == ids.size());
 
     // Threads sharing one recorder.
@@ -855,26 +863,34 @@ void test_interrupted_system_calls() {
 
 void test_moves() {
     const std::string dir = fresh_dir("moves");
-    aegis::EventRecorder first(dir + "/a.log");
+    const std::string a_path = dir + "/a.log";
+    const std::string b_path = dir + "/b.log";
+
+    aegis::EventRecorder first(a_path);
     first.record(make_event("one"));
 
     aegis::EventRecorder second(std::move(first));
+    expect_open_fails(a_path, "move construction must preserve the lifetime lock");
     second.record(make_event("two"));
     bool threw = false;
     try { first.record(make_event("moved-from")); } catch (const std::exception&) { threw = true; }
     CHECK(threw);
 
-    aegis::EventRecorder third(dir + "/b.log");
+    aegis::EventRecorder third(b_path);
     third = std::move(second);
+    expect_open_fails(a_path, "move assignment must preserve the source lifetime lock");
+    CHECK(opens(b_path));  // move assignment released the destination's old lock
     third.record(make_event("three"));
+
     bool valid = false;
-    CHECK((valid_ids(dir + "/a.log", valid) == std::vector<std::string>{"one", "two", "three"}) && valid);
-    CHECK(read_lines(dir + "/b.log").empty());
+    CHECK((valid_ids(a_path, valid) == std::vector<std::string>{"one", "two", "three"}) && valid);
+    CHECK(read_lines(b_path).empty());
 
     aegis::EventRecorder& alias = third;
-    third = std::move(alias);  // self-move must not close the descriptor
+    third = std::move(alias);  // self-move must not close the descriptor or release its lock
+    expect_open_fails(a_path, "self-move must preserve the lifetime lock");
     third.record(make_event("four"));
-    CHECK(valid_ids(dir + "/a.log", valid).size() == 4);
+    CHECK(valid_ids(a_path, valid).size() == 4);
 }
 
 }  // namespace
@@ -887,6 +903,7 @@ int main() {
     base = pattern;
 
     test_basic_and_original_behaviour();
+    test_exclusive_lifetime_lock();
     test_creation_mode_ignores_umask();
     test_path_validation();
     test_file_types_never_block();

@@ -56,22 +56,6 @@ void split_log_path(const std::string& path, std::string& parent, std::string& n
     parent = slash == 0 ? "/" : path.substr(0, slash);
 }
 
-// Holds flock(LOCK_EX) on a descriptor for one scope.
-class FileLock {
-public:
-    explicit FileLock(int fd) : fd_(fd) {
-        while (::flock(fd_, LOCK_EX) < 0) {
-            if (errno != EINTR) throw_errno(errno, "Cannot lock event log");
-        }
-    }
-    ~FileLock() { ::flock(fd_, LOCK_UN); }
-    FileLock(const FileLock&) = delete;
-    FileLock& operator=(const FileLock&) = delete;
-
-private:
-    int fd_;
-};
-
 // The invariants that must hold for the lifetime of the log file.
 bool file_is_acceptable(const struct stat& info) {
     return S_ISREG(info.st_mode) &&
@@ -168,6 +152,13 @@ EventRecorder::EventRecorder(const std::string& path)
     }
     UniqueFd file(fd);
 
+    // One recorder owns this log for its entire lifetime. A competing gateway
+    // must fail startup immediately rather than wait for the current owner.
+    while (::flock(file.get(), LOCK_EX | LOCK_NB) < 0) {
+        if (errno == EINTR) continue;
+        throw_errno(errno, "Event log is already locked or cannot be locked");
+    }
+
     struct stat info {};
     if (::fstat(file.get(), &info) < 0) {
         throw_errno(errno, "Cannot inspect event log");
@@ -191,26 +182,24 @@ EventRecorder::EventRecorder(const std::string& path)
             "with exactly mode 0600 and one hard link");
     }
 
-    {
-        // Under the lock, so another process mid-record cannot look like a torn tail.
-        FileLock lock(file.get());
-        if (::fstat(file.get(), &info) < 0) {
-            throw_errno(errno, "Cannot inspect event log");
+    // The lifetime lock prevents another cooperating recorder from writing
+    // while startup checks the existing log tail.
+    if (::fstat(file.get(), &info) < 0) {
+        throw_errno(errno, "Cannot inspect event log");
+    }
+    if (info.st_size > 0) {
+        char last = '\0';
+        ssize_t got;
+        do {
+            got = ::pread(file.get(), &last, 1, info.st_size - 1);
+        } while (got < 0 && errno == EINTR);
+        if (got != 1) {
+            throw_errno(got < 0 ? errno : EIO, "Cannot read the end of the event log");
         }
-        if (info.st_size > 0) {
-            char last = '\0';
-            ssize_t got;
-            do {
-                got = ::pread(file.get(), &last, 1, info.st_size - 1);
-            } while (got < 0 && errno == EINTR);
-            if (got != 1) {
-                throw_errno(got < 0 ? errno : EIO, "Cannot read the end of the event log");
-            }
-            if (last != '\n') {
-                throw std::runtime_error(
-                    "Event log does not end with a newline (incomplete record); "
-                    "refusing to append until it is inspected");
-            }
+        if (last != '\n') {
+            throw std::runtime_error(
+                "Event log does not end with a newline (incomplete record); "
+                "refusing to append until it is inspected");
         }
     }
 
@@ -278,8 +267,7 @@ void EventRecorder::record(const SecurityEvent& event) {
             "Event recorder is disabled after an earlier write failure");
     }
 
-    FileLock lock(fd_);
-
+    // The lifetime flock is held on fd_; mutex_ serializes this recorder's threads.
     struct stat before {};
     if (::fstat(fd_, &before) < 0) {
         const int error = errno;
