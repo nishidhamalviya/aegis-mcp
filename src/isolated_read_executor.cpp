@@ -237,7 +237,7 @@ bool close_unneeded(int keep_a, int keep_b, int keep_c) {
 }
 
 [[noreturn]] void worker(const ReadGrant& grant, int grant_fd,
-                         int response_fd, int supervisor_pidfd,
+                         int response_fd, int supervisor_pidfd, const Limits& limits,
                          const std::string& host_pid,
                          const std::string& host_net) {
 
@@ -253,7 +253,6 @@ bool close_unneeded(int keep_a, int keep_b, int keep_c) {
     ::close(STDERR_FILENO);
 
     std::string detail;
-    Limits limits;
     if (!apply_limits(limits, detail)) _exit(21);
 
     const FsResult fs = restrict_filesystem_empty();
@@ -289,7 +288,7 @@ bool close_unneeded(int keep_a, int keep_b, int keep_c) {
 namespace {
 
 [[noreturn]] void supervisor(const ReadGrant& grant, int grant_fd,
-                             int response_fd, int gateway_pidfd,
+                             int response_fd, int gateway_pidfd, const Limits& limits,
                              const std::string& host_pid,
                              const std::string& host_net) {
     if (!die_with_parent(gateway_pidfd)) _exit(30);
@@ -320,7 +319,7 @@ namespace {
 
     if (child == 0) {
         ::close(gateway_pidfd);
-        worker(grant, grant_fd, response_fd, supervisor_pidfd,
+        worker(grant, grant_fd, response_fd, supervisor_pidfd, limits,
                host_pid, host_net);
     }
 
@@ -338,7 +337,7 @@ namespace {
 
 } // namespace
 
-ReadResult isolated_read_bounded(const ReadGrant& grant) {
+ReadResult isolated_read_bounded(const ReadGrant& grant, const Limits& limits) {
     ReadResult failure;
     failure.error = EPERM;
     failure.error_message = "isolated read failed";
@@ -378,7 +377,7 @@ ReadResult isolated_read_bounded(const ReadGrant& grant) {
 
     if (child == 0) {
         ::close(pipefd[0]);
-        supervisor(grant, grant_fd, pipefd[1], gateway_pidfd,
+        supervisor(grant, grant_fd, pipefd[1], gateway_pidfd, limits,
                    host_pid, host_net);
     }
 
@@ -463,7 +462,8 @@ ReadResult isolated_read_bounded(const ReadGrant& grant) {
             std::min<long long>(INT_MAX, std::max<long long>(1, remaining + 1)));
 
         pollfd fds[2] = {
-            {pipefd[0], static_cast<short>(POLLIN | POLLHUP | POLLERR), 0},
+            {pipe_eof ? -1 : pipefd[0],
+             static_cast<short>(POLLIN | POLLHUP | POLLERR), 0},
             {supervisor_exited ? -1 : supervisor_pidfd, POLLIN, 0}
         };
 

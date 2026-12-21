@@ -46,12 +46,21 @@ def main():
             return done.returncode, [json.loads(x) for x in done.stdout.splitlines()]
 
         log = root + "/audit.log"
-        code, out = run(log, [request("r1", scope + "/a.bin"), "x" * 200000,
+        code, out = run(log, [request("r1", scope + "/a.bin"),
                               request("r2", "/etc/passwd")])
         check(code == 0, "exit status")
-        check([r["status"] for r in out] == ["success", "invalid_request", "denied"],
+        check([r["status"] for r in out] == ["success", "denied"],
               "statuses: %r" % out)
         check(base64.b64decode(out[0]["content_base64"]) == data, "content")
+
+        # A line beyond the protocol limit is a fatal framing error. The gateway
+        # exits without draining the rest of the untrusted input stream.
+        oversized = subprocess.run(
+            [gateway, "--policy", policy, "--audit-log", log,
+             "--request-state", state],
+            input="x" * 200000, capture_output=True, text=True, timeout=5)
+        check(oversized.returncode == 4, "oversized line must terminate with I/O error")
+        check(oversized.stdout == "", "oversized line must not produce a response")
 
         code, out = run(log, [request("r1", scope + "/a.bin")])
         check(out[0]["status"] == "duplicate_request", "duplicate after restart")

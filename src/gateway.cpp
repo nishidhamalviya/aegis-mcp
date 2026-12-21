@@ -125,20 +125,6 @@ GatewayResponse Gateway::handle(const std::string& input) {
     event.parent_context = {request.parent_type, request.parent_id};
     event.correlation_id = request.correlation_id;
 
-    // Ids are global: agent_id is unauthenticated, so it cannot scope them.
-    switch (registry_.claim(request.request_id)) {
-        case RequestRegistry::Claim::Claimed:
-            break;
-        case RequestRegistry::Claim::Duplicate:
-            return reject(event, std::move(response), GatewayStatus::DuplicateRequest,
-                          RejectionCode::DuplicateRequest,
-                          "request_id has already been used");
-        case RequestRegistry::Claim::Error:
-            return reject(event, std::move(response), GatewayStatus::RegistryFailure,
-                          RejectionCode::RegistryFailure,
-                          "request_id could not be recorded");
-    }
-
     if (request.tool != "filesystem.read") {
         return reject(event, std::move(response), GatewayStatus::Denied,
                       RejectionCode::ToolNotEnabled, "tool is not enabled");
@@ -159,6 +145,21 @@ GatewayResponse Gateway::handle(const std::string& input) {
                       RejectionCode::AuthorizationDenied, authorization.reason());
     }
 
+    // Reserve IDs only after the request is structurally valid and authorized.
+    // agent_id is still unauthenticated and cannot be used as an identity boundary.
+    switch (registry_.claim(request.request_id)) {
+        case RequestRegistry::Claim::Claimed:
+            break;
+        case RequestRegistry::Claim::Duplicate:
+            return reject(event, std::move(response), GatewayStatus::DuplicateRequest,
+                          RejectionCode::DuplicateRequest,
+                          "request_id has already been used");
+        case RequestRegistry::Claim::Error:
+            return reject(event, std::move(response), GatewayStatus::RegistryFailure,
+                          RejectionCode::RegistryFailure,
+                          "request_id could not be recorded");
+    }
+
     event.normalized_arguments = authorization.normalized_arguments();
     event.resource_labels = authorization.resource_labels();
     event.decision = Decision::Allow;
@@ -172,7 +173,7 @@ GatewayResponse Gateway::handle(const std::string& input) {
     ReadResult result;
     response.executed = true;
     try {
-        result = executors_.filesystem_read(*grant);
+        result = executors_.filesystem_read(*grant, policy_.limits);
     } catch (...) {
         result = ReadResult{};
     }

@@ -59,7 +59,7 @@ struct Env {
     }
 
     aegis::ToolExecutors counting() {
-        return {[this](const aegis::ReadGrant& grant) {
+        return {[this](const aegis::ReadGrant& grant, const aegis::Limits&) {
             ++calls;
             return aegis::read_bounded(grant);
         }};
@@ -72,7 +72,7 @@ void test_success_and_ordering() {
     aegis::RequestRegistry registry(env.state);
     bool pending_first = false;
     aegis::Gateway gateway(env.policy, recorder, registry,
-                           {[&](const aegis::ReadGrant& grant) {
+                           {[&](const aegis::ReadGrant& grant, const aegis::Limits&) {
                                const auto seen = events(env.log);
                                pending_first = seen.size() == 1 &&
                                                seen[0].at("outcome") == "pending";
@@ -133,7 +133,7 @@ void test_duplicates_persist() {
         CHECK(gateway.handle(request("r1", env.file)).status == GatewayStatus::Success);
         CHECK(gateway.handle(request("r1", env.file)).status ==
               GatewayStatus::DuplicateRequest);
-        // A denied request consumes its id too.
+        // A denied request must not reserve an ID before authorization.
         CHECK(gateway.handle(request("r2", env.log)).status == GatewayStatus::Denied);
     }
     aegis::EventRecorder recorder(env.log);
@@ -141,15 +141,36 @@ void test_duplicates_persist() {
     aegis::Gateway gateway(env.policy, recorder, registry, env.counting());
     CHECK(gateway.handle(request("r1", env.file, "filesystem.read", "other")).status ==
           GatewayStatus::DuplicateRequest);
-    CHECK(gateway.handle(request("r2", env.file)).status == GatewayStatus::DuplicateRequest);
-    CHECK(env.calls == 1);
+    CHECK(gateway.handle(request("r2", env.file)).status == GatewayStatus::Success);
+    CHECK(env.calls == 2);
 
     const auto seen = events(env.log);
-    REQUIRE(seen.size() == 6);
+    REQUIRE(seen.size() == 7);
     CHECK(seen[2].at("rejection_code") == "duplicate_request");
     CHECK(seen[3].at("rejection_code") == "authorization_denied");
     CHECK(seen[4].at("rejection_code") == "duplicate_request");
-    CHECK(seen[5].at("rejection_code") == "duplicate_request");
+    CHECK(seen[5].at("outcome") == "pending");
+    CHECK(seen[6].at("outcome") == "success");
+}
+
+
+void test_policy_limits_reach_executor() {
+    Env env("policy_limits");
+    env.policy.limits.cpu_seconds = {7, true};
+    env.policy.limits.memory_mb = {384, true};
+    env.policy.limits.max_processes = {11, true};
+    aegis::EventRecorder recorder(env.log);
+    aegis::RequestRegistry registry(env.state);
+    bool received = false;
+    aegis::Gateway gateway(env.policy, recorder, registry,
+        {[&](const aegis::ReadGrant& grant, const aegis::Limits& limits) {
+            received = limits.cpu_seconds.value == 7 && limits.cpu_seconds.required &&
+                       limits.memory_mb.value == 384 && limits.memory_mb.required &&
+                       limits.max_processes.value == 11 && limits.max_processes.required;
+            return aegis::read_bounded(grant);
+        }});
+    CHECK(gateway.handle(request("limits-1", env.file)).status == GatewayStatus::Success);
+    CHECK(received);
 }
 
 void test_pending_audit_failure_blocks_execution() {
@@ -176,7 +197,7 @@ void test_final_audit_failure_withholds_result() {
     aegis::EventRecorder recorder(env.log);
     aegis::RequestRegistry registry(env.state);
     aegis::Gateway gateway(env.policy, recorder, registry,
-                           {[&](const aegis::ReadGrant& grant) {
+                           {[&](const aegis::ReadGrant& grant, const aegis::Limits&) {
                                REQUIRE(::chmod(env.log.c_str(), 0640) == 0);
                                return aegis::read_bounded(grant);
                            }});
@@ -197,7 +218,7 @@ void test_bad_executors() {
     int mode = 0;
 
     aegis::Gateway gateway(env.policy, recorder, registry,
-                           {[&](const aegis::ReadGrant&) -> aegis::ReadResult {
+                           {[&](const aegis::ReadGrant&, const aegis::Limits&) -> aegis::ReadResult {
                                aegis::ReadResult result;
                                switch (mode) {
                                    case 0:
@@ -319,6 +340,7 @@ int main() {
     test_success_and_ordering();
     test_rejections_never_execute();
     test_duplicates_persist();
+    test_policy_limits_reach_executor();
     test_pending_audit_failure_blocks_execution();
     test_final_audit_failure_withholds_result();
     test_bad_executors();

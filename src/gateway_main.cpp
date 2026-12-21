@@ -14,25 +14,28 @@
 
 namespace {
 
-// The request parser refuses more than 64 KiB; one byte more is kept so that it
-// can see that a line was too long.
-constexpr std::size_t MAX_LINE_BYTES = 64 * 1024 + 1;
+constexpr std::size_t MAX_LINE_BYTES = 64 * 1024;
 
 constexpr int EXIT_STARTUP = 2;
 constexpr int EXIT_AUDIT = 3;
 constexpr int EXIT_IO = 4;
 
-// Reads one line in bounded memory. The excess of an over-long line is discarded.
-bool read_line(std::string& line) {
+enum class LineStatus { Line, End, TooLong, Error };
+
+// Stop immediately when a peer exceeds the protocol limit. Do not drain an
+// attacker-controlled stream looking for a newline.
+LineStatus read_line(std::string& line) {
     line.clear();
     bool any = false;
     int c;
     while ((c = std::getchar()) != EOF) {
+        if (c == '\n') return LineStatus::Line;
+        if (line.size() == MAX_LINE_BYTES) return LineStatus::TooLong;
+        line.push_back(static_cast<char>(c));
         any = true;
-        if (c == '\n') return true;
-        if (line.size() < MAX_LINE_BYTES) line.push_back(static_cast<char>(c));
     }
-    return any && !std::ferror(stdin);
+    if (std::ferror(stdin)) return LineStatus::Error;
+    return any ? LineStatus::Line : LineStatus::End;
 }
 
 std::string base64(const std::string& bytes) {
@@ -90,17 +93,20 @@ int run(const std::string& policy_path, const std::string& log_path,
     aegis::EventRecorder recorder(log_path);
     aegis::RequestRegistry registry(state_path);
     aegis::Gateway gateway(std::move(policy), recorder, registry,
-                           {[](const aegis::ReadGrant& grant) {
-                               return aegis::isolated_read_bounded(grant);
+                           {[](const aegis::ReadGrant& grant, const aegis::Limits& limits) {
+                               return aegis::isolated_read_bounded(grant, limits);
                            }});
 
     std::string line;
-    while (read_line(line)) {
+    for (;;) {
+        const LineStatus status = read_line(line);
+        if (status == LineStatus::End) return 0;
+        if (status == LineStatus::TooLong || status == LineStatus::Error)
+            return EXIT_IO;
         const aegis::GatewayResponse response = gateway.handle(line);
         if (!write_response(response)) return EXIT_IO;
         if (gateway.disabled()) return EXIT_AUDIT;
     }
-    return std::ferror(stdin) ? EXIT_IO : 0;
 }
 
 }  // namespace

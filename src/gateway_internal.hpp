@@ -2,6 +2,7 @@
 
 #include "gateway.hpp"
 #include "read_executor.hpp"
+#include "limits.hpp"
 
 #include <functional>
 #include <mutex>
@@ -11,7 +12,7 @@ namespace aegis {
 // Internal executor injection interface. Production uses the isolated worker;
 // unit tests may inject controlled executors.
 struct ToolExecutors {
-    std::function<ReadResult(const ReadGrant&)> filesystem_read;
+    std::function<ReadResult(const ReadGrant&, const Limits&)> filesystem_read;
 };
 
 // Internal dispatch implementation. External agents must communicate through

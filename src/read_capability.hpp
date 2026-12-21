@@ -11,13 +11,14 @@ namespace aegis {
 class AuthorizationResult;
 struct Policy;
 struct ReadResult;
+struct Limits;
 struct ToolRequest;
 class ReadGrant;
 
 // Production executor: reads through the authorized descriptor in an isolated worker.
 // This function enforces the isolated read path, not Gateway audit ordering. Direct
 // callers do not create or verify a durable Pending audit event.
-[[nodiscard]] ReadResult isolated_read_bounded(const ReadGrant& grant);
+[[nodiscard]] ReadResult isolated_read_bounded(const ReadGrant& grant, const Limits& limits);
 
 // Declared here so that ReadGrant can befriend exactly these two functions.
 [[nodiscard]] AuthorizationResult authorize_tool(const ToolRequest& request,
@@ -53,7 +54,7 @@ private:
     friend AuthorizationResult authorize_tool(const ToolRequest& request,
                                               const Policy& policy);
     friend ReadResult read_bounded(const ReadGrant& grant);
-    friend ReadResult isolated_read_bounded(const ReadGrant& grant);
+    friend ReadResult isolated_read_bounded(const ReadGrant& grant, const Limits& limits);
 
     UniqueFd file_;                  // verified O_RDONLY | O_CLOEXEC descriptor
     std::string directory_path_;     // labels and logs only
