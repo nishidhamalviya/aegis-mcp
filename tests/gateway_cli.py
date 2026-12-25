@@ -58,7 +58,7 @@ def main():
         oversized = subprocess.run(
             [gateway, "--policy", policy, "--audit-log", log,
              "--request-state", state],
-            input="x" * 200000, capture_output=True, text=True, timeout=5)
+            input="x" * (2 * 1024 * 1024 + 1), capture_output=True, text=True, timeout=5)
         check(oversized.returncode == 4, "oversized line must terminate with I/O error")
         check(oversized.stdout == "", "oversized line must not produce a response")
 

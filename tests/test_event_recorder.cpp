@@ -2,6 +2,7 @@
 #include "event_recorder.hpp"
 #include "test_check.hpp"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/resource.h>
@@ -17,6 +18,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstdarg>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -50,6 +52,12 @@ std::atomic<int> truncate_calls{0};
 std::atomic<bool> fail_sync{false};
 std::atomic<bool> fail_directory_sync{false};
 std::atomic<bool> fail_truncate{false};
+std::atomic<int> openat_fail_count{0};
+std::atomic<int> openat_errno{EINTR};
+std::atomic<int> openat_calls{0};
+std::atomic<int> openat_required_flags{0};
+std::atomic<int> openat_excluded_flags{0};
+std::string openat_target_name;
 
 bool is_regular_file(int fd) {
     static auto real_fstat = reinterpret_cast<int (*)(int, struct stat*)>(dlsym(RTLD_NEXT, "fstat"));
@@ -63,8 +71,44 @@ void reset() {
     fsync_sequence = 0; file_sync_order = 0; directory_sync_order = 0;
     truncate_calls = 0;
     fail_sync = false; fail_directory_sync = false; fail_truncate = false;
+    openat_fail_count = 0; openat_errno = EINTR; openat_calls = 0;
+    openat_required_flags = 0; openat_excluded_flags = 0;
+    openat_target_name.clear();
 }
 }  // namespace hook
+
+extern "C" int openat(int dirfd, const char* pathname, int flags, ...) {
+    using Fn = int (*)(int, const char*, int, ...);
+    static Fn real = reinterpret_cast<Fn>(dlsym(RTLD_NEXT, "openat"));
+
+    mode_t mode = 0;
+    const bool has_mode = (flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE;
+    if (has_mode) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = static_cast<mode_t>(va_arg(ap, unsigned int));
+        va_end(ap);
+    }
+
+    const int req_flags = hook::openat_required_flags.load();
+    const int exc_flags = hook::openat_excluded_flags.load();
+    const bool target_match =
+        !hook::openat_target_name.empty() &&
+        hook::openat_target_name == pathname &&
+        (flags & req_flags) == req_flags &&
+        (flags & exc_flags) == 0;
+    if (target_match && hook::openat_fail_count.load() > 0) {
+        ++hook::openat_calls;
+        hook::openat_fail_count.fetch_sub(1);
+        errno = hook::openat_errno.load();
+        return -1;
+    }
+    if (target_match && hook::openat_calls.load() > 0) {
+        ++hook::openat_calls;
+    }
+
+    return has_mode ? real(dirfd, pathname, flags, mode) : real(dirfd, pathname, flags);
+}
 
 extern "C" ssize_t write(int fd, const void* buffer, size_t count) {
     using Fn = ssize_t (*)(int, const void*, size_t);
@@ -893,6 +937,187 @@ void test_moves() {
     CHECK(valid_ids(a_path, valid).size() == 4);
 }
 
+int count_open_fds() {
+    DIR* dir = ::opendir("/proc/self/fd");
+    if (!dir) return -1;
+    int count = 0;
+    while (::readdir(dir) != nullptr) ++count;
+    ::closedir(dir);
+    return count;
+}
+
+void test_openat_eintr_recovery() {
+    const std::string dir = fresh_dir("openat_eintr");
+    const std::string p1 = dir + "/one.log";
+    const std::string p2 = dir + "/seven.log";
+    const std::string p3 = dir + "/eight.log";
+    const std::string p4 = dir + "/eacces.log";
+    const int fds_before = count_open_fds();
+
+    // 1. Single EINTR on directory openat(".") recovers cleanly.
+    hook::reset();
+    hook::openat_target_name = ".";
+    hook::openat_required_flags = O_DIRECTORY;
+    hook::openat_errno = EINTR;
+    hook::openat_fail_count = 1;
+    {
+        aegis::EventRecorder recorder(p1);
+        recorder.record(make_event("after-1-eintr"));
+    }
+    CHECK(hook::openat_calls.load() == 2);
+    CHECK(hook::openat_fail_count.load() == 0);
+    bool valid = false;
+    CHECK((valid_ids(p1, valid) == std::vector<std::string>{"after-1-eintr"}) && valid);
+
+    // 2. Seven consecutive EINTRs (boundary MAX_OPENAT_EINTR_RETRIES - 1) recover cleanly.
+    hook::reset();
+    hook::openat_target_name = ".";
+    hook::openat_required_flags = O_DIRECTORY;
+    hook::openat_errno = EINTR;
+    hook::openat_fail_count = 7;
+    {
+        aegis::EventRecorder recorder(p2);
+        recorder.record(make_event("after-7-eintr"));
+    }
+    CHECK(hook::openat_calls.load() == 8);
+    CHECK(hook::openat_fail_count.load() == 0);
+    CHECK((valid_ids(p2, valid) == std::vector<std::string>{"after-7-eintr"}) && valid);
+
+    // 3. Eight consecutive EINTRs exhaust bounded retries and fail closed without creating log.
+    hook::reset();
+    hook::openat_target_name = ".";
+    hook::openat_required_flags = O_DIRECTORY;
+    hook::openat_errno = EINTR;
+    hook::openat_fail_count = 8;
+    int caught_errno = 0;
+    try {
+        aegis::EventRecorder recorder(p3);
+    } catch (const std::system_error& e) {
+        caught_errno = e.code().value();
+    }
+    CHECK(caught_errno == EINTR);
+    CHECK(hook::openat_calls.load() == 8);
+    CHECK(!fs::exists(p3));
+    CHECK(count_open_fds() == fds_before);
+
+    // 4. Non-EINTR error (EACCES) fails immediately without retrying.
+    hook::reset();
+    hook::openat_target_name = ".";
+    hook::openat_required_flags = O_DIRECTORY;
+    hook::openat_errno = EACCES;
+    hook::openat_fail_count = 5;
+    caught_errno = 0;
+    try {
+        aegis::EventRecorder recorder(p4);
+    } catch (const std::system_error& e) {
+        caught_errno = e.code().value();
+    }
+    CHECK(caught_errno == EACCES);
+    CHECK(hook::openat_calls.load() == 1);
+    CHECK(!fs::exists(p4));
+    CHECK(count_open_fds() == fds_before);
+
+    // 5. Log-file creation openat(name, O_CREAT | O_EXCL): recovery, exhaustion, non-EINTR.
+    const std::string c1 = dir + "/create-ok.log";
+    hook::reset();
+    hook::openat_target_name = "create-ok.log";
+    hook::openat_required_flags = O_CREAT | O_EXCL;
+    hook::openat_errno = EINTR;
+    hook::openat_fail_count = 2;
+    {
+        aegis::EventRecorder recorder(c1);
+        recorder.record(make_event("created-after-eintr"));
+    }
+    CHECK(hook::openat_calls.load() == 3);
+    CHECK((valid_ids(c1, valid) == std::vector<std::string>{"created-after-eintr"}) && valid);
+    CHECK(count_open_fds() == fds_before);
+
+    const std::string c2 = dir + "/create-exhaust.log";
+    hook::reset();
+    hook::openat_target_name = "create-exhaust.log";
+    hook::openat_required_flags = O_CREAT | O_EXCL;
+    hook::openat_errno = EINTR;
+    hook::openat_fail_count = 8;
+    caught_errno = 0;
+    try {
+        aegis::EventRecorder recorder(c2);
+    } catch (const std::system_error& e) {
+        caught_errno = e.code().value();
+    }
+    CHECK(caught_errno == EINTR);
+    CHECK(hook::openat_calls.load() == 8);
+    CHECK(!fs::exists(c2));
+    CHECK(count_open_fds() == fds_before);
+
+    const std::string c3 = dir + "/create-eacces.log";
+    hook::reset();
+    hook::openat_target_name = "create-eacces.log";
+    hook::openat_required_flags = O_CREAT | O_EXCL;
+    hook::openat_errno = EACCES;
+    hook::openat_fail_count = 5;
+    caught_errno = 0;
+    try {
+        aegis::EventRecorder recorder(c3);
+    } catch (const std::system_error& e) {
+        caught_errno = e.code().value();
+    }
+    CHECK(caught_errno == EACCES);
+    CHECK(hook::openat_calls.load() == 1);
+    CHECK(!fs::exists(c3));
+    CHECK(count_open_fds() == fds_before);
+
+    // 6. Existing-log reopen openat(name, flags without O_CREAT): recovery, exhaustion, non-EINTR.
+    hook::reset();
+    hook::openat_target_name = "create-ok.log";
+    hook::openat_excluded_flags = O_CREAT;
+    hook::openat_errno = EINTR;
+    hook::openat_fail_count = 2;
+    {
+        aegis::EventRecorder recorder(c1);
+        recorder.record(make_event("reopened-after-eintr"));
+    }
+    CHECK(hook::openat_calls.load() == 3);
+    CHECK((valid_ids(c1, valid) ==
+           std::vector<std::string>{"created-after-eintr", "reopened-after-eintr"}) && valid);
+    CHECK(count_open_fds() == fds_before);
+
+    hook::reset();
+    hook::openat_target_name = "create-ok.log";
+    hook::openat_excluded_flags = O_CREAT;
+    hook::openat_errno = EINTR;
+    hook::openat_fail_count = 8;
+    caught_errno = 0;
+    try {
+        aegis::EventRecorder recorder(c1);
+    } catch (const std::system_error& e) {
+        caught_errno = e.code().value();
+    }
+    CHECK(caught_errno == EINTR);
+    CHECK(hook::openat_calls.load() == 8);
+    CHECK((valid_ids(c1, valid) ==
+           std::vector<std::string>{"created-after-eintr", "reopened-after-eintr"}) && valid);
+    CHECK(count_open_fds() == fds_before);
+
+    hook::reset();
+    hook::openat_target_name = "create-ok.log";
+    hook::openat_excluded_flags = O_CREAT;
+    hook::openat_errno = EACCES;
+    hook::openat_fail_count = 5;
+    caught_errno = 0;
+    try {
+        aegis::EventRecorder recorder(c1);
+    } catch (const std::system_error& e) {
+        caught_errno = e.code().value();
+    }
+    CHECK(caught_errno == EACCES);
+    CHECK(hook::openat_calls.load() == 1);
+    CHECK((valid_ids(c1, valid) ==
+           std::vector<std::string>{"created-after-eintr", "reopened-after-eintr"}) && valid);
+    CHECK(count_open_fds() == fds_before);
+
+    hook::reset();
+}
+
 }  // namespace
 
 int main() {
@@ -923,6 +1148,7 @@ int main() {
     test_unrecoverable_partial_write_disables_the_recorder();
     test_writers_do_not_interleave();
     test_interrupted_system_calls();
+    test_openat_eintr_recovery();
     test_moves();
 
     std::error_code ignored;

@@ -3,6 +3,7 @@
 // Every negative case starts from a fully valid request and changes exactly one thing,
 // then checks both that parsing failed AND that the failure names the intended reason.
 // That way a case cannot pass because of some unrelated validation error.
+#include "database_types.hpp"
 #include "test_check.hpp"
 #include "tool_request.hpp"
 
@@ -225,7 +226,7 @@ void test_nul_bytes() {
 
 void test_sizes() {
     const std::string frame = build([] { Fields f; f.arguments = "{\"p\":\"\"}"; return f; }());
-    const std::size_t room = 65536 - frame.size();
+    const std::size_t room = aegis::MAX_REQUEST_BYTES - frame.size();
 
     auto padded = [&](std::size_t extra) {
         Fields f;
@@ -233,12 +234,45 @@ void test_sizes() {
         return build(f);
     };
 
-    CHECK(padded(0).size() == 65536);
-    CHECK(padded(1).size() == 65537);
-    accepted(padded(0), "exactly 65536 bytes");
-    rejected(padded(1), "request size is invalid", "65537 bytes");
+    CHECK(padded(0).size() == aegis::MAX_REQUEST_BYTES);
+    CHECK(padded(1).size() == aegis::MAX_REQUEST_BYTES + 1);
+    accepted(padded(0), "exactly MAX_REQUEST_BYTES");
+    rejected(padded(1), "request size is invalid", "MAX_REQUEST_BYTES + 1");
     rejected(padded(1000), "request size is invalid", "far over the limit");
-    accepted(padded(0).substr(0, padded(0).size()), "65536 bytes, again, unchanged");
+
+    // Maximum valid database.query payload (16 KiB SQL + 4 x 64 KiB params = 256 KiB total)
+    // must fit comfortably within MAX_REQUEST_BYTES.
+    {
+        const std::string p(aegis::MAX_PARAMETER_BYTES, 'p');
+        Fields db;
+        db.tool = "\"database.query\"";
+        db.arguments = nlohmann::json{
+            {"path", "/tmp/sample.db"},
+            {"sql", std::string(aegis::MAX_SQL_BYTES, 's')},
+            {"parameters", nlohmann::json::array({p, p, p, p})}
+        }.dump();
+        accepted(build(db), "max database.query payload");
+    }
+
+    // ASCII control characters (including DEL) in database.query path must be rejected
+    // at the request boundary.
+    for (const char* esc : {"\\n", "\\r", "\\t", "\\u001b", "\\u007f", "\\u0000"}) {
+        Fields db;
+        db.tool = "\"database.query\"";
+        db.arguments = std::string("{\"path\":\"/tmp/a") + esc + "b.db\",\"sql\":\"SELECT 1\"}";
+        rejected(build(db), "database path contains control characters",
+                 std::string("database.query path with ") + esc);
+    }
+
+    // ASCII control characters (including DEL) in shell.run command must be rejected
+    // at the request boundary.
+    for (const char* esc : {"\\n", "\\r", "\\t", "\\u001b", "\\u007f", "\\u0000"}) {
+        Fields sh;
+        sh.tool = "\"shell.run\"";
+        sh.arguments = std::string("{\"command\":\"/usr/bin/a") + esc + "b\"}";
+        rejected(build(sh), "shell command path contains control characters",
+                 std::string("shell.run command with ") + esc);
+    }
 
     rejected("", "request size is invalid", "empty input");
 }

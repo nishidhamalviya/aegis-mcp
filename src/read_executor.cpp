@@ -33,7 +33,7 @@ ReadResult failure(int error) {
 
 }  // namespace
 
-ReadResult read_bounded(const ReadGrant& grant) {
+ReadResult ReadExecutorAccess::read_bounded(const ReadGrant& grant) {
     if (!grant.file_.valid()) return failure(EBADF);
 
     const int fd = grant.file_.get();
@@ -66,5 +66,11 @@ ReadResult read_bounded(const ReadGrant& grant) {
     result.content = std::move(buffer);
     return result;
 }
+
+#ifdef AEGIS_TESTING
+ReadResult read_bounded(const ReadGrant& grant) {
+    return ReadExecutorAccess::read_bounded(grant);
+}
+#endif
 
 }  // namespace aegis

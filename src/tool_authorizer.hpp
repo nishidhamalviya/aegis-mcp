@@ -4,10 +4,11 @@
 #include "read_capability.hpp"
 #include "security_event.hpp"
 #include "tool_request.hpp"
+#include "tool_access.hpp"
 
-#include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace aegis {
@@ -28,7 +29,7 @@ public:
     AuthorizationResult& operator=(const AuthorizationResult&) = delete;
 
     AuthorizationResult(AuthorizationResult&& other) noexcept
-        : grant_(std::move(other.grant_)),
+        : capability_(std::move(other.capability_)),
           normalized_arguments_(std::move(other.normalized_arguments_)),
           resource_labels_(std::move(other.resource_labels_)),
           reason_(std::move(other.reason_)) {
@@ -37,7 +38,7 @@ public:
 
     AuthorizationResult& operator=(AuthorizationResult&& other) noexcept {
         if (this != &other) {
-            grant_ = std::move(other.grant_);  // closes any descriptor held before
+            capability_ = std::move(other.capability_);  // closes any descriptor held before
             normalized_arguments_ = std::move(other.normalized_arguments_);
             resource_labels_ = std::move(other.resource_labels_);
             reason_ = std::move(other.reason_);
@@ -49,15 +50,35 @@ public:
     ~AuthorizationResult() = default;
 
     [[nodiscard]] Decision decision() const noexcept {
-        return grant_.has_value() ? Decision::Allow : Decision::Deny;
+        return capability_.index() != 0 ? Decision::Allow : Decision::Deny;
     }
 
-    // Null exactly when the decision is Deny. Owned by this result: the pointer is
-    // invalid once the result is destroyed, moved from or assigned to.
+    // Exactly one capability accessor is non-null when the decision is Allow.
+    // The returned pointer is owned by this result.
     [[nodiscard]] const ReadGrant* grant() const& noexcept {
-        return grant_.has_value() ? &*grant_ : nullptr;
+        return std::get_if<ReadGrant>(&capability_);
     }
     const ReadGrant* grant() const&& = delete;
+
+    [[nodiscard]] const StatGrant* stat_grant() const& noexcept {
+        return std::get_if<StatGrant>(&capability_);
+    }
+    const StatGrant* stat_grant() const&& = delete;
+
+    [[nodiscard]] const ListGrant* list_grant() const& noexcept {
+        return std::get_if<ListGrant>(&capability_);
+    }
+    const ListGrant* list_grant() const&& = delete;
+
+    [[nodiscard]] const DatabaseGrant* database_grant() const& noexcept {
+        return std::get_if<DatabaseGrant>(&capability_);
+    }
+    const DatabaseGrant* database_grant() const&& = delete;
+
+    [[nodiscard]] const ShellGrant* shell_grant() const& noexcept {
+        return std::get_if<ShellGrant>(&capability_);
+    }
+    const ShellGrant* shell_grant() const&& = delete;
 
     [[nodiscard]] const std::string& reason() const& noexcept { return reason_; }
     const std::string& reason() const&& = delete;
@@ -77,33 +98,39 @@ private:
     explicit AuthorizationResult(std::string reason) noexcept
         : reason_(std::move(reason)) {}
 
+    using Capability = std::variant<
+        std::monostate, ReadGrant, StatGrant, ListGrant, DatabaseGrant, ShellGrant>;
+
     // Allow. authorize_tool() passes a grant over a verified descriptor.
-    AuthorizationResult(ReadGrant grant, nlohmann::json normalized_arguments,
+    AuthorizationResult(Capability capability, nlohmann::json normalized_arguments,
                         std::vector<std::string> resource_labels,
                         std::string reason) noexcept
-        : grant_(std::move(grant)),
+        : capability_(std::move(capability)),
           normalized_arguments_(std::move(normalized_arguments)),
           resource_labels_(std::move(resource_labels)),
           reason_(std::move(reason)) {}
 
     void clear() noexcept {
-        grant_.reset();  // a moved-from optional would otherwise stay engaged
+        capability_.emplace<std::monostate>();  // moved-from alternatives stay engaged
         normalized_arguments_ = nullptr;
         resource_labels_.clear();
         reason_.clear();
     }
 
-    friend AuthorizationResult authorize_tool(const ToolRequest& request,
-                                              const Policy& policy);
+    friend class ToolAuthorizerAccess;
+#ifdef AEGIS_TEST_GRANT_INTERNALS
+    friend struct TestAccess;
+#endif
 
-    std::optional<ReadGrant> grant_;
+    Capability capability_;
     nlohmann::json normalized_arguments_ = nlohmann::json::object();
     std::vector<std::string> resource_labels_;
     std::string reason_;
 };
 
 // Authorizes a request against the loaded security policy. Default-deny: only
-// "filesystem.read" is recognized, and any error or exception yields Deny.
+// "filesystem.read", "filesystem.stat", "filesystem.list", "database.query"
+// and "shell.run" are recognized, and any error or exception yields Deny.
 //
 // This function never reads file contents and never executes a tool. It does touch
 // the filesystem read-only: it opens each matching policy directory (refusing
@@ -122,9 +149,30 @@ private:
 // not record an audit event or enforce audit-before-execution. Applications that
 // require the Gateway's durable audit guarantee must not use this function as a
 // substitute for Gateway::handle().
+// Internal authorization entry point; production callers must route through
+// Gateway::handle().
+class ToolAuthorizerAccess {
+private:
+    [[nodiscard]] static AuthorizationResult authorize(
+        const ToolRequest& request,
+        const Policy& policy,
+        AuthorizationKey key);
+
+    friend class Gateway;
+#ifdef AEGIS_TESTING
+    friend AuthorizationResult authorize_tool(
+        const ToolRequest& request,
+        const Policy& policy,
+        AuthorizationKey key);
+#endif
+};
+
+#ifdef AEGIS_TESTING
 [[nodiscard]] AuthorizationResult authorize_tool(
     const ToolRequest& request,
-    const Policy& policy
+    const Policy& policy,
+    AuthorizationKey key
 );
+#endif
 
 }  // namespace aegis

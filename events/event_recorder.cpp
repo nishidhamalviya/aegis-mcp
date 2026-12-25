@@ -19,6 +19,16 @@ namespace {
 
 constexpr std::size_t MAX_RECORD_BYTES = 1024 * 1024;
 constexpr std::size_t MAX_NAME_BYTES = 255;
+constexpr int MAX_OPENAT_EINTR_RETRIES = 8;
+
+int openat_retry_eintr(int dirfd, const char* path, int flags, mode_t mode = 0) noexcept {
+    for (int attempt = 0; attempt < MAX_OPENAT_EINTR_RETRIES; ++attempt) {
+        const int fd = ::openat(dirfd, path, flags, mode);
+        if (fd >= 0 || errno != EINTR) return fd;
+    }
+    errno = EINTR;
+    return -1;
+}
 
 [[noreturn]] void throw_errno(int error, const char* what) {
     throw std::system_error(error, std::generic_category(), what);
@@ -120,7 +130,7 @@ EventRecorder::EventRecorder(const std::string& path)
 
     // O_PATH descriptors cannot be fsync()ed. Obtain a readable descriptor
     // for synchronizing the directory entry after opening or creating the log.
-    UniqueFd sync_parent(::openat(
+    UniqueFd sync_parent(openat_retry_eintr(
         parent.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (!sync_parent.valid()) {
         throw_errno(errno, "Cannot open event log directory for synchronization");
@@ -135,7 +145,7 @@ EventRecorder::EventRecorder(const std::string& path)
     // so nobody else can have prepared it. When it exists, look at its type *before*
     // opening it, so a device node is never opened. The checks after the open are the
     // authority; this one only avoids needless side effects.
-    int fd = ::openat(parent.get(), name.c_str(), flags | O_CREAT | O_EXCL, 0600);
+    int fd = openat_retry_eintr(parent.get(), name.c_str(), flags | O_CREAT | O_EXCL, 0600);
     const bool created = fd >= 0;
     if (fd < 0 && errno == EEXIST) {
         struct stat existing {};
@@ -145,7 +155,7 @@ EventRecorder::EventRecorder(const std::string& path)
         if (!S_ISREG(existing.st_mode)) {
             throw std::runtime_error("Event log must be a regular file");
         }
-        fd = ::openat(parent.get(), name.c_str(), flags);
+        fd = openat_retry_eintr(parent.get(), name.c_str(), flags);
     }
     if (fd < 0) {
         throw_errno(errno, "Cannot open event log");

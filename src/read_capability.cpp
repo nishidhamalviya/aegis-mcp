@@ -96,6 +96,15 @@ bool open_verified_directory(const AllowedDir& dir, UniqueFd& out,
     return true;
 }
 
+UniqueFd open_beneath(int directory_fd, const std::string& relative,
+                      std::uint64_t flags) {
+    if (directory_fd < 0 || (relative != "." && !is_clean_relative_path(relative))) {
+        errno = EINVAL;
+        return UniqueFd();
+    }
+    return UniqueFd(openat2_beneath(directory_fd, relative, flags));
+}
+
 UniqueFd open_regular_file(int directory_fd, const std::string& relative,
                            int& error) {
     if (directory_fd < 0 || !is_clean_relative_path(relative)) {

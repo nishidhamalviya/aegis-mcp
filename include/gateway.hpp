@@ -3,6 +3,9 @@
 #include "config.hpp"
 #include "event_recorder.hpp"
 #include "request_registry.hpp"
+#include "tool_results.hpp"
+
+#include <optional>
 
 #include <string>
 
@@ -27,7 +30,11 @@ struct GatewayResponse {
     std::string reason;
     bool executed = false;       // an executor was invoked
     std::string content;         // raw bytes; non-empty only on Success
-    bool truncated = false;
+    bool truncated = false;      // read content or listing hit a bound
+    std::optional<FileMetadata> metadata;                // filesystem.stat success
+    std::optional<std::vector<DirectoryEntry>> entries;  // filesystem.list success
+    std::optional<DatabaseQueryOutput> database_result;  // database.query success
+    std::optional<ShellResult> shell_result;             // shell.run success
 };
 
 // True if path is, or lies beneath, one of the policy's read-only directories.

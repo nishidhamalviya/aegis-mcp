@@ -7,6 +7,7 @@
 
 #include <seccomp.h>
 
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -32,6 +33,7 @@ namespace {
 
 constexpr std::uint32_t RESPONSE_MAGIC = 0x41454752;
 constexpr int WORKER_TIMEOUT_MS = 10000;
+constexpr std::uint64_t READ_WORKER_STACK_BYTES = 8ULL * 1024ULL * 1024ULL;
 
 struct ResponseHeader {
     std::uint32_t magic;
@@ -151,7 +153,7 @@ CleanupResult terminate_and_reap(pid_t child, int pidfd) {
     return result;
 }
 
-bool install_worker_filter(int grant_fd, int response_fd) {
+bool install_worker_filter(WorkerProfile profile, int grant_fd, int response_fd) {
     scmp_filter_ctx ctx = seccomp_init(SCMP_ACT_ERRNO(EPERM));
     if (!ctx) return false;
 
@@ -167,20 +169,50 @@ bool install_worker_filter(int grant_fd, int response_fd) {
             ok = false;
     };
 
-    allow_fd(SCMP_SYS(pread64), grant_fd);
+    switch (profile) {
+        case WorkerProfile::Read: allow_fd(SCMP_SYS(pread64), grant_fd); break;
+        case WorkerProfile::Stat: allow_fd(SCMP_SYS(fstat), grant_fd); break;
+        case WorkerProfile::List: allow_fd(SCMP_SYS(getdents64), grant_fd); break;
+    }
     allow_fd(SCMP_SYS(write), response_fd);
 
     allow(SCMP_SYS(brk));
-    allow(SCMP_SYS(mmap));
+    // Anonymous private mappings without PROT_EXEC and without MAP_SHARED.
+    if (seccomp_rule_add(
+            ctx, SCMP_ACT_ALLOW, SCMP_SYS(mmap), 3,
+            SCMP_A2(SCMP_CMP_MASKED_EQ, PROT_EXEC, 0),
+            SCMP_A3(SCMP_CMP_MASKED_EQ, MAP_SHARED | MAP_ANONYMOUS, MAP_ANONYMOUS),
+            SCMP_A4(SCMP_CMP_EQ, static_cast<scmp_datum_t>(static_cast<unsigned int>(-1)))) != 0) {
+        ok = false;
+    }
     allow(SCMP_SYS(munmap));
-    allow(SCMP_SYS(mprotect));
+    // mprotect without PROT_EXEC.
+    if (seccomp_rule_add(
+            ctx, SCMP_ACT_ALLOW, SCMP_SYS(mprotect), 1,
+            SCMP_A2(SCMP_CMP_MASKED_EQ, PROT_EXEC, 0)) != 0) {
+        ok = false;
+    }
     allow(SCMP_SYS(madvise));
+    // Read-only prlimit64 for the calling process (pid == 0, new_limit == NULL, old_limit != NULL).
+    if (seccomp_rule_add(
+            ctx, SCMP_ACT_ALLOW, SCMP_SYS(prlimit64), 3,
+            SCMP_A0(SCMP_CMP_EQ, 0),
+            SCMP_A2(SCMP_CMP_EQ, 0),
+            SCMP_A3(SCMP_CMP_NE, 0)) != 0) {
+        ok = false;
+    }
     allow(SCMP_SYS(rt_sigreturn));
     allow(SCMP_SYS(exit_group));
 
     if (ok && seccomp_load(ctx) != 0) ok = false;
     seccomp_release(ctx);
-    return ok;
+    if (!ok) return false;
+    // Verify enforcement: a forbidden syscall and PROT_EXEC mapping must be refused.
+    void* exec_p = ::mmap(nullptr, 4096, PROT_READ | PROT_EXEC,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    const bool exec_mmap_denied = (exec_p == MAP_FAILED && errno == EPERM);
+    if (exec_p != MAP_FAILED) ::munmap(exec_p, 4096);
+    return ::syscall(SYS_getppid) == -1 && errno == EPERM && exec_mmap_denied;
 }
 
 bool close_supervisor_unneeded(int grant_fd, int response_fd,
@@ -236,7 +268,9 @@ bool close_unneeded(int keep_a, int keep_b, int keep_c) {
 #endif
 }
 
-[[noreturn]] void worker(const ReadGrant& grant, int grant_fd,
+using WorkerBody = std::function<ReadResult(int response_fd)>;
+
+[[noreturn]] void worker(WorkerProfile profile, const WorkerBody& body, int grant_fd,
                          int response_fd, int supervisor_pidfd, const Limits& limits,
                          const std::string& host_pid,
                          const std::string& host_net) {
@@ -252,19 +286,23 @@ bool close_unneeded(int keep_a, int keep_b, int keep_c) {
     ::close(STDOUT_FILENO);
     ::close(STDERR_FILENO);
 
+    LimitEnforcementOptions limit_opts;
+    limit_opts.forbid_processes = true;
+    limit_opts.forbid_file_writes = true;
+    limit_opts.stack_bytes = READ_WORKER_STACK_BYTES;
     std::string detail;
-    if (!apply_limits(limits, detail)) _exit(21);
+    if (!apply_limits(limits, limit_opts, detail)) _exit(21);
 
     const FsResult fs = restrict_filesystem_empty();
     if (fs.status != FsStatus::Applied) _exit(22);
 
-    if (!install_worker_filter(grant_fd, response_fd)) _exit(23);
+    if (!install_worker_filter(profile, grant_fd, response_fd)) _exit(23);
 
     // The authorized descriptor is the only file descriptor available to read.
     // The worker returns a bounded binary response; it never serializes JSON.
-    ReadResult result = read_bounded(grant);
+    ReadResult result = body(response_fd);
 
-    if (result.content.size() > MAX_READ_BYTES + 1) _exit(24);
+    if (result.content.size() > MAX_READ_BYTES) _exit(24);
 
     ResponseHeader header{
         RESPONSE_MAGIC,
@@ -287,7 +325,7 @@ bool close_unneeded(int keep_a, int keep_b, int keep_c) {
 
 namespace {
 
-[[noreturn]] void supervisor(const ReadGrant& grant, int grant_fd,
+[[noreturn]] void supervisor(WorkerProfile profile, const WorkerBody& body, int grant_fd,
                              int response_fd, int gateway_pidfd, const Limits& limits,
                              const std::string& host_pid,
                              const std::string& host_net) {
@@ -319,7 +357,7 @@ namespace {
 
     if (child == 0) {
         ::close(gateway_pidfd);
-        worker(grant, grant_fd, response_fd, supervisor_pidfd, limits,
+        worker(profile, body, grant_fd, response_fd, supervisor_pidfd, limits,
                host_pid, host_net);
     }
 
@@ -337,13 +375,26 @@ namespace {
 
 } // namespace
 
-ReadResult isolated_read_bounded(const ReadGrant& grant, const Limits& limits) {
+ReadResult IsolatedWorkerAccess::run_isolated(
+    int grant_fd, const Limits& limits, WorkerProfile profile,
+    const WorkerBody& body, std::chrono::milliseconds timeout) {
     ReadResult failure;
     failure.error = EPERM;
     failure.error_message = "isolated read failed";
 
-    const int grant_fd = grant.file_.get();
     if (grant_fd < 3) return failure;
+
+    std::string limit_error;
+    if (!validate_limits(limits, limit_error)) {
+        failure.error = EINVAL;
+        failure.error_message = "invalid policy resource limits";
+        return failure;
+    }
+    if (!validate_limits_against_current(limits, limit_error)) {
+        failure.error = EPERM;
+        failure.error_message = "policy resource limits cannot be enforced";
+        return failure;
+    }
 
     const std::string host_pid = pid_identity();
     const std::string host_net = net_identity();
@@ -377,7 +428,7 @@ ReadResult isolated_read_bounded(const ReadGrant& grant, const Limits& limits) {
 
     if (child == 0) {
         ::close(pipefd[0]);
-        supervisor(grant, grant_fd, pipefd[1], gateway_pidfd, limits,
+        supervisor(profile, body, grant_fd, pipefd[1], gateway_pidfd, limits,
                    host_pid, host_net);
     }
 
@@ -417,8 +468,7 @@ ReadResult isolated_read_bounded(const ReadGrant& grant, const Limits& limits) {
     }
 
     using Clock = std::chrono::steady_clock;
-    const auto deadline = Clock::now() +
-                          std::chrono::milliseconds(WORKER_TIMEOUT_MS);
+    const auto deadline = Clock::now() + timeout;
     constexpr std::size_t MAX_RESPONSE =
         sizeof(ResponseHeader) + MAX_READ_BYTES;
 
@@ -572,8 +622,7 @@ ReadResult isolated_read_bounded(const ReadGrant& grant, const Limits& limits) {
         response.size() == sizeof(ResponseHeader) + header.length;
 
     const bool result_valid =
-        (header.ok == 1 && header.error == 0 &&
-         (header.truncated == 0 || header.length == MAX_READ_BYTES)) ||
+        (header.ok == 1 && header.error == 0) ||
         (header.ok == 0 && header.error > 0 &&
          header.length == 0 && header.truncated == 0);
 
@@ -603,4 +652,194 @@ ReadResult isolated_read_bounded(const ReadGrant& grant, const Limits& limits) {
     return result;
 }
 
-} // namespace aegis
+namespace {
+
+constexpr std::chrono::milliseconds TOOL_TIMEOUT{WORKER_TIMEOUT_MS};
+
+// struct linux_dirent64: u64 ino, s64 off, u16 reclen, u8 type, char name[].
+constexpr std::size_t DIRENT_LENGTH_AT = 16;
+constexpr std::size_t DIRENT_TYPE_AT = 18;
+constexpr std::size_t DIRENT_NAME_AT = 19;
+
+bool valid_stat_mode(std::uint32_t mode) {
+    return (mode & ~static_cast<std::uint32_t>(S_IFMT | 07777)) == 0 &&
+           (S_ISREG(mode) || S_ISDIR(mode));
+}
+
+ReadResult stat_body(int fd) {
+    ReadResult result;
+    struct stat info {};
+    if (::syscall(SYS_fstat, fd, &info) != 0) {
+        result.error = errno ? errno : EIO;
+        return result;
+    }
+    if (!valid_stat_mode(info.st_mode) || info.st_size < 0) {
+        result.error = EIO;
+        return result;
+    }
+    const StatWire wire{static_cast<std::uint32_t>(info.st_mode), 0,
+                        static_cast<std::uint64_t>(info.st_size),
+                        static_cast<std::int64_t>(info.st_mtime)};
+    result.content.assign(reinterpret_cast<const char*>(&wire), sizeof(wire));
+    result.ok = true;
+    return result;
+}
+
+// Payload: one record per entry, a type character followed by the NUL-terminated name.
+ReadResult list_body(int fd) {
+    ReadResult result;
+    alignas(8) char buffer[4096];
+    std::size_t count = 0;
+    while (!result.truncated) {
+        const long n = ::syscall(SYS_getdents64, fd, buffer, sizeof(buffer));
+        if (n < 0 && errno == EINTR) continue;
+        if (n == 0) break;
+        const bool valid = n > 0 && static_cast<std::size_t>(n) <= sizeof(buffer) &&
+                           append_directory_records(buffer, static_cast<std::size_t>(n),
+                                                    result, count);
+        if (!valid) {
+            ReadResult failed;
+            failed.error = n < 0 ? (errno ? errno : EIO) : EIO;
+            return failed;
+        }
+    }
+    result.ok = true;
+    return result;
+}
+
+}  // namespace
+
+bool append_directory_records(const char* buffer, std::size_t size,
+                              ReadResult& payload, std::size_t& count) {
+    for (std::size_t at = 0; at < size;) {
+        const std::size_t left = size - at;
+        if (left <= DIRENT_NAME_AT) return false;
+        std::uint16_t length = 0;
+        std::memcpy(&length, buffer + at + DIRENT_LENGTH_AT, sizeof(length));
+        if (length <= DIRENT_NAME_AT || length > left || length % 8 != 0) return false;
+
+        const char* name = buffer + at + DIRENT_NAME_AT;
+        const void* end = std::memchr(name, '\0', length - DIRENT_NAME_AT);
+        if (!end) return false;
+        const auto name_length =
+            static_cast<std::size_t>(static_cast<const char*>(end) - name);
+        if (name_length == 0 || name_length > MAX_NAME_BYTES ||
+            std::memchr(name, '/', name_length)) {
+            return false;
+        }
+        const auto type = static_cast<unsigned char>(buffer[at + DIRENT_TYPE_AT]);
+        at += length;
+
+        if (std::strcmp(name, ".") == 0 || std::strcmp(name, "..") == 0) continue;
+        if (count == MAX_LIST_ENTRIES ||
+            payload.content.size() + name_length + 2 > MAX_LIST_BYTES) {
+            payload.truncated = true;
+            return true;
+        }
+        // DT_REG = 8, DT_DIR = 4, DT_LNK = 10. Unknown types are not looked up.
+        payload.content.push_back(type == 8 ? 'f' : type == 4 ? 'd' : type == 10 ? 'l' : 'o');
+        payload.content.append(name, name_length + 1);
+        ++count;
+    }
+    return true;
+}
+
+StatResult parse_stat_payload(const ReadResult& payload) {
+    StatResult result;
+    StatWire wire{};
+    if (!payload.ok || payload.error != 0 || payload.truncated ||
+        payload.content.size() != sizeof(wire)) {
+        return result;
+    }
+    std::memcpy(&wire, payload.content.data(), sizeof(wire));
+    // A negative off_t would appear here as a value above INT64_MAX.
+    if (wire.reserved != 0 || !valid_stat_mode(wire.mode) ||
+        wire.size > static_cast<std::uint64_t>(INT64_MAX)) {
+        return result;
+    }
+    result.metadata = {S_ISDIR(wire.mode) ? "directory" : "file", wire.mode & 0777U,
+                       wire.size, wire.modified_seconds};
+    result.ok = true;
+    return result;
+}
+
+ListResult parse_list_payload(const ReadResult& payload) {
+    if (!payload.ok || payload.error != 0 || payload.content.size() > MAX_LIST_BYTES) {
+        return ListResult{};
+    }
+    ListResult result;
+    const std::string& data = payload.content;
+    for (std::size_t at = 0; at < data.size();) {
+        const char kind = data[at++];
+        const std::size_t end = data.find('\0', at);
+        if (end == std::string::npos) return ListResult{};
+        const char* type = kind == 'f' ? "file" : kind == 'd' ? "directory"
+                           : kind == 'l' ? "symlink" : kind == 'o' ? "other" : "";
+        DirectoryEntry entry{data.substr(at, end - at), type};
+        at = end + 1;
+        if (!valid_entry(entry) || result.entries.size() == MAX_LIST_ENTRIES) {
+            return ListResult{};
+        }
+        result.entries.push_back(std::move(entry));
+    }
+    std::sort(result.entries.begin(), result.entries.end(),
+              [](const DirectoryEntry& a, const DirectoryEntry& b) { return a.name < b.name; });
+    result.truncated = payload.truncated;
+    result.ok = true;
+    return result;
+}
+
+ReadResult isolated_read_bounded(
+    const ReadGrant& grant, const Limits& limits, const ExecutionTicket& ticket) {
+    if (!ticket.consume("filesystem.read")) {
+        ReadResult denied;
+        denied.error = EPERM;
+        denied.error_message = "execution ticket is missing, used or for another tool";
+        return denied;
+    }
+
+    ReadResult result = IsolatedWorkerAccess::run_isolated(
+        grant.file_.get(), limits, WorkerProfile::Read,
+        [&grant](int) { return ReadExecutorAccess::read_bounded(grant); }, TOOL_TIMEOUT);
+    if (result.truncated && result.content.size() != MAX_READ_BYTES) {
+        ReadResult invalid;
+        invalid.error = EIO;
+        invalid.error_message = "isolated worker returned a malformed response";
+        return invalid;
+    }
+    return result;
+}
+
+StatResult isolated_stat(
+    const StatGrant& grant, const Limits& limits, const ExecutionTicket& ticket) {
+    if (!ticket.consume("filesystem.stat")) return {};
+
+    const int fd = grant.target_.get();
+    return parse_stat_payload(IsolatedWorkerAccess::run_isolated(
+        fd, limits, WorkerProfile::Stat, [fd](int) { return stat_body(fd); },
+        TOOL_TIMEOUT));
+}
+
+ListResult isolated_list(
+    const ListGrant& grant, const Limits& limits, const ExecutionTicket& ticket) {
+    if (!ticket.consume("filesystem.list")) return {};
+
+    // A fresh open file description, so listing does not move the grant's position.
+    const UniqueFd fresh(::openat(grant.directory_.get(), ".",
+                                  O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+                                  O_NONBLOCK | O_CLOEXEC));
+    const int fd = fresh.get();
+    if (fd < 0) return ListResult{};
+    return parse_list_payload(IsolatedWorkerAccess::run_isolated(
+        fd, limits, WorkerProfile::List, [fd](int) { return list_body(fd); },
+        TOOL_TIMEOUT));
+}
+
+#ifdef AEGIS_TESTING
+ReadResult run_isolated(int grant_fd, const Limits& limits, WorkerProfile profile,
+                        const WorkerBody& body, std::chrono::milliseconds timeout) {
+    return IsolatedWorkerAccess::run_isolated(grant_fd, limits, profile, body, timeout);
+}
+#endif
+
+}  // namespace aegis
