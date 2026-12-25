@@ -1,6 +1,8 @@
 // Policy validation and directory enforcement. usage: test_config parse|directories|landlock|owner-file|owner-directory
 // Exit 3 = cannot be tested here (skip).
 #include "config.hpp"
+#include "database_types.hpp"
+#include "shell_types.hpp"
 #include <fcntl.h>
 #include <pwd.h>
 #include <sched.h>
@@ -193,6 +195,197 @@ static void directories() {
                   "inside an allowed directory", "policy deep inside allowed directory");
 }
 
+
+static std::string databases(const std::string& list) {
+    return "{\"version\":1,\"database\":{\"read_only\":[" + list + "]}}";
+}
+
+static void databases() {
+    const std::string db = base + "/sample.db";
+    std::ofstream(db, std::ios::binary) << "SQLite test placeholder";
+    chmod(db.c_str(), 0600);
+
+    Policy policy;
+    accepted("{\"version\":1}", &policy);
+    check(!policy.database_read_only,
+          "omitted database policy remains unset");
+
+    accepted(databases(""), &policy);
+    check(policy.database_read_only && policy.database_read_only->empty(),
+          "empty database list grants nothing");
+
+    accepted(databases(quoted(db)), &policy);
+    struct stat st{};
+    check(policy.database_read_only &&
+          policy.database_read_only->size() == 1 &&
+          !stat(db.c_str(), &st) &&
+          (*policy.database_read_only)[0].path == db &&
+          (*policy.database_read_only)[0].dev == st.st_dev &&
+          (*policy.database_read_only)[0].ino == st.st_ino,
+          "database file identity recorded");
+
+    rejected("{\"version\":1,\"database\":{}}",
+             "database.read_only must be an array");
+    rejected("{\"version\":1,\"database\":{\"read_only\":\"x\"}}",
+             "database.read_only must be an array");
+    rejected("{\"version\":1,\"database\":{\"read_only\":[1]}}",
+             "database.read_only must contain only strings");
+    rejected("{\"version\":1,\"database\":{\"read_only\":[],\"other\":[]}}",
+             "unsupported key");
+
+    const auto bad = [](const std::string& path, const std::string& reason) {
+        rejected(databases(quoted(path)), reason);
+    };
+
+    bad("relative.db", "not an absolute path");
+    bad(base + "/missing.db", "cannot be opened");
+    bad(base, "not a regular file");
+    bad("", "not an absolute path");
+
+    const std::string empty = base + "/empty.db";
+    { std::ofstream out(empty); }
+    chmod(empty.c_str(), 0600);
+    bad(empty, "is empty");
+
+    fs::create_symlink(db, base + "/database-link");
+    bad(base + "/database-link", "symlink");
+
+    const std::string linked_a = base + "/database-hardlink-a.db";
+    const std::string linked_b = base + "/database-hardlink-b.db";
+    std::ofstream(linked_a, std::ios::binary) << "SQLite test placeholder";
+    chmod(linked_a.c_str(), 0600);
+    fs::create_hard_link(linked_a, linked_b);
+    bad(linked_a, "link count 1");
+
+    const std::string group_writable = base + "/database-gw.db";
+    std::ofstream(group_writable, std::ios::binary) << "SQLite test placeholder";
+    chmod(group_writable.c_str(), 0620);
+    bad(group_writable, "group- or world-writable");
+
+    const std::string world_writable = base + "/database-ww.db";
+    std::ofstream(world_writable, std::ios::binary) << "SQLite test placeholder";
+    chmod(world_writable.c_str(), 0602);
+    bad(world_writable, "group- or world-writable");
+
+    const std::string hidden_dir = base + "/.hidden-db";
+    fs::create_directory(hidden_dir);
+    const std::string hidden_db = hidden_dir + "/sample.db";
+    std::ofstream(hidden_db, std::ios::binary) << "SQLite test placeholder";
+    bad(hidden_db, "hidden directory");
+
+    bad("/etc/hosts", "system path");
+    bad(base + "//sample.db", "canonical form");
+    bad(base + "/./sample.db", "canonical form");
+    bad(base + "/sub/../sample.db", "canonical form");
+    bad(base + "/sample.db/", "canonical form");
+    rejected("{\"version\":1,\"database\":{\"read_only\":[\"" + base + "/a\\nb.db\"]}}", "control character");
+    rejected("{\"version\":1,\"database\":{\"read_only\":[\"" + base + "/a\\rb.db\"]}}", "control character");
+    rejected("{\"version\":1,\"database\":{\"read_only\":[\"" + base + "/a\\tb.db\"]}}", "control character");
+    rejected("{\"version\":1,\"database\":{\"read_only\":[\"" + base + "/a\\u001bb.db\"]}}", "control character");
+    bad(base + "/a\x7f" "b.db", "control character");
+
+    // Policy file itself must be rejected.
+    const std::string self_policy = base + "/self-database-policy.json";
+    {
+        std::ofstream out(self_policy);
+        out << databases(quoted(self_policy));
+    }
+    chmod(self_policy.c_str(), 0600);
+    rejected_file(self_policy, "policy file", "database path is the policy file");
+
+    const std::string exact_max = base + "/database-exact-max.db";
+    { std::ofstream out(exact_max, std::ios::binary); out << "x"; }
+    chmod(exact_max.c_str(), 0600);
+    fs::resize_file(exact_max, aegis::MAX_DATABASE_BYTES);
+    accepted(databases(quoted(exact_max)));
+
+    const std::string too_large = base + "/database-too-large.db";
+    { std::ofstream out(too_large, std::ios::binary); out << "x"; }
+    chmod(too_large.c_str(), 0600);
+    fs::resize_file(too_large, aegis::MAX_DATABASE_BYTES + 1);
+    bad(too_large, "16 MiB");
+
+    rejected(databases(quoted(db) + "," + quoted(db)),
+             "duplicate database file");
+
+    // Cross-scope overlap checks between database.read_only and filesystem.read_only.
+    {
+        const std::string fs_dir = base + "/db";
+        const std::string fs_nested = fs_dir + "/nested";
+        const std::string fs_lookalike = base + "/db-other";
+        const std::string fs_separate = base + "/docs";
+        fs::create_directories(fs_nested);
+        fs::create_directory(fs_lookalike);
+        fs::create_directory(fs_separate);
+
+        const std::string direct_db = fs_dir + "/direct.db";
+        const std::string nested_db = fs_nested + "/deep.db";
+        const std::string lookalike_db = fs_lookalike + "/app.db";
+        for (const std::string& p : {direct_db, nested_db, lookalike_db}) {
+            std::ofstream(p, std::ios::binary) << "SQLite test placeholder";
+            chmod(p.c_str(), 0600);
+        }
+
+        // Direct overlap rejected with both scopes named.
+        rejected("{\"version\":1,\"filesystem\":{\"read_only\":[" + quoted(fs_dir) +
+                 "]},\"database\":{\"read_only\":[" + quoted(direct_db) + "]}}",
+                 "overlaps with filesystem.read_only");
+        // Nested overlap rejected.
+        rejected("{\"version\":1,\"filesystem\":{\"read_only\":[" + quoted(fs_dir) +
+                 "]},\"database\":{\"read_only\":[" + quoted(nested_db) + "]}}",
+                 "overlaps with filesystem.read_only");
+        // Second directory in filesystem.read_only overlapping DB rejected.
+        rejected("{\"version\":1,\"filesystem\":{\"read_only\":[" + quoted(fs_separate) + "," +
+                 quoted(fs_dir) + "]},\"database\":{\"read_only\":[" + quoted(direct_db) + "]}}",
+                 fs_dir);
+        // Prefix lookalike (/db vs /db-other/app.db) must be ACCEPTED.
+        accepted("{\"version\":1,\"filesystem\":{\"read_only\":[" + quoted(fs_dir) +
+                 "]},\"database\":{\"read_only\":[" + quoted(lookalike_db) + "]}}");
+        // Unrelated non-overlapping scopes must be ACCEPTED.
+        accepted("{\"version\":1,\"filesystem\":{\"read_only\":[" + quoted(fs_separate) +
+                 "]},\"database\":{\"read_only\":[" + quoted(lookalike_db) + "]}}");
+    }
+
+    // Policy-level table allowlist validation.
+    accepted("{\"version\":1,\"database\":{\"read_only\":[" + quoted(db) + "]}}", &policy);
+    check(policy.database_read_only &&
+          !(*policy.database_read_only)[0].allowed_tables.has_value(),
+          "omitted database allowed_tables remains unset");
+    accepted("{\"version\":1,\"database\":{\"read_only\":[" + quoted(db) +
+             "],\"allowed_tables\":{" + quoted(db) + ":[]}}}", &policy);
+    check(policy.database_read_only &&
+          (*policy.database_read_only)[0].allowed_tables.has_value() &&
+          (*policy.database_read_only)[0].allowed_tables->empty(),
+          "explicit empty database allowed_tables is distinguished from omitted");
+    accepted("{\"version\":1,\"database\":{\"read_only\":[" + quoted(db) +
+             "],\"allowed_tables\":{" + quoted(db) + ":[\"items\",\"users\"]}}}", &policy);
+    check(policy.database_read_only &&
+          (*policy.database_read_only)[0].allowed_tables.has_value() &&
+          *(*policy.database_read_only)[0].allowed_tables ==
+              std::vector<std::string>{"items", "users"},
+          "database allowed_tables recorded");
+    rejected("{\"version\":1,\"database\":{\"read_only\":[" + quoted(db) +
+             "],\"allowed_tables\":{\"/tmp/unconfigured.db\":[\"items\"]}}}",
+             "unconfigured database");
+    rejected("{\"version\":1,\"database\":{\"read_only\":[" + quoted(db) +
+             "],\"allowed_tables\":{" + quoted(db) + ":[123]}}}",
+             "only strings");
+    rejected("{\"version\":1,\"database\":{\"read_only\":[" + quoted(db) +
+             "],\"allowed_tables\":{" + quoted(db) + ":[\"\"]}}}",
+             "invalid table name");
+
+    std::string many;
+    for (int i = 0; i < 17; ++i) {
+        const std::string path = base + "/database-" + std::to_string(i);
+        std::ofstream(path) << "placeholder";
+        chmod(path.c_str(), 0600);
+        many += (i ? "," : "") + quoted(path);
+        if (i == 15)
+            accepted(databases(many));
+    }
+    rejected(databases(many), "more than 16");
+}
+
 template <class F> static int in_child(F body) {
     std::fflush(stdout);
     const pid_t pid = fork();
@@ -366,6 +559,127 @@ static int landlock() {
 
     return 0;
 }
+static void shell() {
+    auto cmd_policy = [](const std::string& entry) {
+        return "{\"version\":1,\"shell\":{\"commands\":[" + entry + "]}}";
+    };
+    const std::string exe = base + "/echo-bin";
+    fs::copy_file("/usr/bin/echo", exe, fs::copy_options::overwrite_existing);
+    chmod(exe.c_str(), 0700);
+
+    Policy policy;
+    accepted(cmd_policy("{\"executable\":" + quoted(exe) +
+                        ",\"max_args\":2,\"allowed_args\":[\"a\",\"b\"],\"allow_stdin\":true}"),
+             &policy);
+    check(policy.shell_commands && policy.shell_commands->size() == 1 &&
+          (*policy.shell_commands)[0].executable == exe &&
+          (*policy.shell_commands)[0].max_args == 2 &&
+          (*policy.shell_commands)[0].allowed_args == std::vector<std::string>{"a", "b"} &&
+          (*policy.shell_commands)[0].allow_stdin,
+          "shell command config recorded");
+
+    // Defaults: max_args=0, allowed_args={}, allow_stdin=false.
+    accepted(cmd_policy("{\"executable\":" + quoted(exe) + "}"), &policy);
+    check(policy.shell_commands &&
+          (*policy.shell_commands)[0].max_args == 0 &&
+          (*policy.shell_commands)[0].allowed_args.empty() &&
+          !(*policy.shell_commands)[0].allow_stdin,
+          "shell command defaults");
+
+    // Reject wildcard arguments (max_args > 0 with empty/missing allowed_args).
+    rejected(cmd_policy("{\"executable\":" + quoted(exe) + ",\"max_args\":1}"),
+             "requires explicit allowed_args");
+    rejected(cmd_policy("{\"executable\":" + quoted(exe) + ",\"max_args\":2,\"allowed_args\":[]}"),
+             "requires explicit allowed_args");
+    rejected(cmd_policy("{\"executable\":" + quoted(exe) + ",\"max_args\":0,\"allowed_args\":[\"a\"]}"),
+             "must be empty when max_args is 0");
+
+    // Reject dangerous interpreter flags inside allowed_args.
+    for (const char* flag : {"-c", "-e", "-lc", "-ic", "-exec", "--eval", "--eval=1",
+                             "--command", "--command=id", "--exec=/bin/sh"}) {
+        rejected(cmd_policy("{\"executable\":" + quoted(exe) +
+                            ",\"max_args\":1,\"allowed_args\":[" + quoted(flag) + "]}"),
+                 "forbidden interpreter flag");
+    }
+
+    // Reject scripts / non-ELF executables.
+    const std::string script = base + "/wrapper-script";
+    { std::ofstream out(script, std::ios::binary); out << "#!/bin/true\n"; }
+    chmod(script.c_str(), 0700);
+    rejected(cmd_policy("{\"executable\":" + quoted(script) + "}"), "ELF64");
+
+    // Reject blocked shells, scripting runtimes, and command wrappers by basename.
+    for (const char* bad_name : {"sh", "bash", "dash", "Python3", "python3.10",
+                                 "perl", "env", "xargs", "find", "awk", "ruby",
+                                 "node", "curl", "git"}) {
+        const std::string bad_exe = base + "/" + bad_name;
+        fs::copy_file("/usr/bin/echo", bad_exe, fs::copy_options::overwrite_existing);
+        chmod(bad_exe.c_str(), 0700);
+        rejected(cmd_policy("{\"executable\":" + quoted(bad_exe) + "}"),
+                 "blocked interpreter");
+    }
+
+    // Reject duplicate (dev, ino).
+    rejected("{\"version\":1,\"shell\":{\"commands\":[{\"executable\":" + quoted(exe) +
+             "},{\"executable\":" + quoted(exe) + "}]}}", "duplicate shell command");
+
+    // Reject unknown keys.
+    rejected(cmd_policy("{\"executable\":" + quoted(exe) + ",\"env\":{\"A\":\"B\"}}"),
+             "unsupported");
+    // Reject relative, non-canonical, control chars, symlink.
+    rejected(cmd_policy("{\"executable\":\"echo\"}"), "absolute path");
+    rejected(cmd_policy("{\"executable\":" + quoted(base + "//echo-bin") + "}"), "canonical");
+    rejected(cmd_policy("{\"executable\":\"" + base + "/a\\nb\"}"), "control character");
+    rejected(cmd_policy("{\"executable\":\"" + base + "/a\\u007fb\"}"), "control character");
+    const std::string link = base + "/fake-exe-link";
+    fs::create_symlink(exe, link);
+    rejected(cmd_policy("{\"executable\":" + quoted(link) + "}"), "cannot be opened safely");
+
+    // Reject non-executable, group/world-writable, empty.
+    const std::string nonexec = base + "/nonexec";
+    fs::copy_file("/usr/bin/echo", nonexec, fs::copy_options::overwrite_existing);
+    chmod(nonexec.c_str(), 0600);
+    rejected(cmd_policy("{\"executable\":" + quoted(nonexec) + "}"), "not executable");
+
+    const std::string gw = base + "/gw-exe";
+    fs::copy_file("/usr/bin/echo", gw, fs::copy_options::overwrite_existing);
+    chmod(gw.c_str(), 0720);
+    rejected(cmd_policy("{\"executable\":" + quoted(gw) + "}"), "group- or world-writable");
+
+    const std::string empty = base + "/empty-exe";
+    { std::ofstream out(empty, std::ios::binary); }
+    chmod(empty.c_str(), 0700);
+    rejected(cmd_policy("{\"executable\":" + quoted(empty) + "}"), "empty");
+
+    // Reject out-of-range max_args and invalid allowed_args / allow_stdin.
+    rejected(cmd_policy("{\"executable\":" + quoted(exe) + ",\"max_args\":17}"), "0 to 16");
+    rejected(cmd_policy("{\"executable\":" + quoted(exe) + ",\"allowed_args\":[1]}"), "only strings");
+    rejected(cmd_policy("{\"executable\":" + quoted(exe) + ",\"allow_stdin\":\"yes\"}"), "boolean");
+
+    std::string too_many_args = "[";
+    for (std::size_t i = 0; i <= aegis::MAX_SHELL_ALLOWED_ARGS; ++i) {
+        if (i) too_many_args += ",";
+        too_many_args += "\"a\"";
+    }
+    too_many_args += "]";
+    rejected(cmd_policy("{\"executable\":" + quoted(exe) + ",\"max_args\":1,\"allowed_args\":" +
+                        too_many_args + "}"), "at most 64");
+
+    // Reject > 16 shell commands.
+    std::string many;
+    for (std::size_t i = 0; i <= aegis::MAX_SHELL_COMMANDS; ++i) {
+        const std::string p = base + "/sh-cmd-" + std::to_string(i);
+        fs::copy_file("/usr/bin/echo", p, fs::copy_options::overwrite_existing);
+        chmod(p.c_str(), 0700);
+        if (i) many += ",";
+        many += "{\"executable\":" + quoted(p) + "}";
+        if (i == aegis::MAX_SHELL_COMMANDS - 1) {
+            accepted("{\"version\":1,\"shell\":{\"commands\":[" + many + "]}}");
+        }
+    }
+    rejected("{\"version\":1,\"shell\":{\"commands\":[" + many + "]}}", "more than 16");
+}
+
 int main(int argc, char** argv) {
     const std::string_view which = argc == 2 ? argv[1] : "";
     char dir[] = "/tmp/aegis-config-XXXXXX";
@@ -374,6 +688,8 @@ int main(int argc, char** argv) {
     int code = 0;
     if (which == "parse") parse();
     else if (which == "directories") directories();
+    else if (which == "databases") databases();
+    else if (which == "shell") shell();
     else if (which == "landlock") code = landlock();
     else if (which == "owner-file") code = owner_file();
     else if (which == "owner-directory") code = owner_directory();

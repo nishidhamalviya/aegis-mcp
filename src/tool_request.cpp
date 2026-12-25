@@ -1,4 +1,5 @@
 #include "tool_request.hpp"
+#include "database_types.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -13,8 +14,6 @@ namespace aegis {
 namespace {
 
 using json = nlohmann::json;
-
-constexpr std::size_t MAX_REQUEST_BYTES = 64 * 1024;
 
 [[noreturn]] void reject(const std::string& message) {
     throw std::runtime_error(message);
@@ -165,6 +164,21 @@ ToolRequest build_request(const json& root) {
     }
 
     request.arguments = root.at("arguments");
+
+    // Reject ASCII control characters (including DEL) in database/shell paths at
+    // the request boundary, before dispatch or authorization.
+    if (request.tool == "database.query" &&
+        request.arguments.contains("path") &&
+        request.arguments.at("path").is_string() &&
+        has_ascii_control(request.arguments.at("path").get_ref<const std::string&>())) {
+        reject("database path contains control characters");
+    }
+    if (request.tool == "shell.run" &&
+        request.arguments.contains("command") &&
+        request.arguments.at("command").is_string() &&
+        has_ascii_control(request.arguments.at("command").get_ref<const std::string&>())) {
+        reject("shell command path contains control characters");
+    }
 
     if (!root.contains("parent_context")) {
         reject("parent_context is required");

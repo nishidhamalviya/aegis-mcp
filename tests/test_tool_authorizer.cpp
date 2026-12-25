@@ -2,9 +2,12 @@
 //
 // The authorizer must decide from what the filesystem really contains (resolved
 // beneath a verified directory descriptor), never from how a path string is spelled.
+#define AEGIS_TEST_GRANT_INTERNALS
+#include "database_types.hpp"
 #include "read_capability.hpp"
 #include "read_executor.hpp"
 #include "test_check.hpp"
+#include "test_access.hpp"
 #include "tool_authorizer.hpp"
 
 #include <fcntl.h>
@@ -40,6 +43,11 @@ static_assert(!ExposesFields<Result>);
 static_assert(!TemporaryGivesView<Result>);
 static_assert(!std::is_default_constructible_v<Result>);
 static_assert(!std::is_copy_constructible_v<Result>);
+static_assert(!std::is_default_constructible_v<aegis::ShellGrant>);
+static_assert(!std::is_copy_constructible_v<aegis::ShellGrant>);
+static_assert(!std::is_copy_assignable_v<aegis::ShellGrant>);
+static_assert(std::is_nothrow_move_constructible_v<aegis::ShellGrant>);
+static_assert(std::is_nothrow_move_assignable_v<aegis::ShellGrant>);
 static_assert(!std::is_copy_assignable_v<Result>);
 static_assert(!std::is_aggregate_v<Result>);
 static_assert(!std::is_constructible_v<Result, std::string>);
@@ -52,6 +60,24 @@ static_assert(std::is_same_v<decltype(std::declval<Result&>().grant()),
 static_assert(std::is_same_v<decltype(std::declval<Result&>().reason()), const std::string&>);
 
 // The capability boundary, checked at compile time from non-friend code.
+static_assert(!std::is_default_constructible_v<aegis::StatGrant>);
+static_assert(!std::is_copy_constructible_v<aegis::StatGrant>);
+static_assert(!std::is_copy_assignable_v<aegis::StatGrant>);
+static_assert(!std::is_constructible_v<aegis::StatGrant, aegis::UniqueFd>);
+static_assert(std::is_nothrow_move_constructible_v<aegis::StatGrant>);
+static_assert(std::is_nothrow_move_assignable_v<aegis::StatGrant>);
+static_assert(!std::is_default_constructible_v<aegis::ListGrant>);
+static_assert(!std::is_copy_constructible_v<aegis::ListGrant>);
+static_assert(!std::is_copy_assignable_v<aegis::ListGrant>);
+static_assert(!std::is_constructible_v<aegis::ListGrant, aegis::UniqueFd>);
+static_assert(std::is_nothrow_move_constructible_v<aegis::ListGrant>);
+static_assert(std::is_nothrow_move_assignable_v<aegis::ListGrant>);
+static_assert(!std::is_default_constructible_v<aegis::DatabaseGrant>);
+static_assert(!std::is_copy_constructible_v<aegis::DatabaseGrant>);
+static_assert(!std::is_copy_assignable_v<aegis::DatabaseGrant>);
+static_assert(!std::is_constructible_v<aegis::DatabaseGrant, aegis::UniqueFd>);
+static_assert(std::is_nothrow_move_constructible_v<aegis::DatabaseGrant>);
+static_assert(std::is_nothrow_move_assignable_v<aegis::DatabaseGrant>);
 static_assert(!std::is_default_constructible_v<aegis::ReadGrant>);
 static_assert(!std::is_copy_constructible_v<aegis::ReadGrant>);
 static_assert(!std::is_copy_assignable_v<aegis::ReadGrant>);
@@ -82,12 +108,25 @@ aegis::Policy policy_for(const std::vector<std::string>& directories) {
     return policy;
 }
 
+aegis::AllowedDatabase database_identity_of(const std::string& path) {
+    struct stat info {};
+    REQUIRE(::stat(path.c_str(), &info) == 0);
+    return {path, info.st_dev, info.st_ino};
+}
+
+aegis::Policy database_policy_for(const std::string& path) {
+    aegis::Policy policy;
+    policy.database_read_only =
+        std::vector<aegis::AllowedDatabase>{database_identity_of(path)};
+    return policy;
+}
+
 aegis::AuthorizationResult authorize(const std::string& tool, const nlohmann::json& arguments,
                                      const aegis::Policy& policy) {
     aegis::ToolRequest request;
     request.tool = tool;
     request.arguments = arguments;
-    return aegis::authorize_tool(request, policy);
+    return aegis::authorize_tool(request, policy, aegis::TestAccess::key());
 }
 
 aegis::AuthorizationResult read_path(const std::string& path, const aegis::Policy& policy) {
@@ -107,7 +146,13 @@ std::string read_through(const aegis::AuthorizationResult& result) {
 }
 
 bool consistent(const Result& result) {
-    return (result.decision() == Decision::Allow) == (result.grant() != nullptr);
+    const int grants =
+        (result.grant() != nullptr) +
+        (result.stat_grant() != nullptr) +
+        (result.list_grant() != nullptr) +
+        (result.database_grant() != nullptr);
+    return (result.decision() == Decision::Allow) == (grants == 1) &&
+           grants <= 1;
 }
 
 std::size_t open_descriptors() {
@@ -365,7 +410,7 @@ void test_lexical_rejections(const Fixture& f) {
 void test_tool_names(const Fixture& f) {
     const nlohmann::json args = {{"path", f.scope + "/report.txt"}};
     const std::vector<std::string> not_enabled = {
-        "database.query", "shell.run", "shell.exec", "filesystem.write", "filesystem.delete",
+        "shell.exec", "filesystem.write", "filesystem.delete",
         "filesystem.readx", "filesystem.read.all", "filesystem", "Filesystem.read",
         "FILESYSTEM.READ", "filesystem.read ", " filesystem.read", "filesystem.read\n",
         "filesystem.read\t", std::string("filesystem.read\0", 16), std::string("filesystem.read\0x", 17),
@@ -378,6 +423,467 @@ void test_tool_names(const Fixture& f) {
         CHECK_MSG(result.grant() == nullptr, "no grant for denied tool [" + tool + "]");
     }
     CHECK(authorize("filesystem.read", args, f.policy).decision() == Decision::Allow);
+
+    const auto database = authorize(
+        "database.query",
+        {{"path", f.scope + "/report.txt"}, {"sql", "SELECT 1"}},
+        f.policy);
+    CHECK(database.decision() == Decision::Deny);
+    CHECK(database.reason() == "database read-only scope is not configured");
+    CHECK(database.database_grant() == nullptr);
+
+    const auto shell = authorize(
+        "shell.run",
+        {{"command", f.scope + "/report.txt"}},
+        f.policy);
+    CHECK(shell.decision() == Decision::Deny);
+    CHECK(shell.reason() == "shell command policy is not configured");
+    CHECK(shell.shell_grant() == nullptr);
+}
+
+void test_database_authorization() {
+    std::string key_error;
+    const auto audit_ctx = aegis::DatabaseAuditContext::create(key_error);
+    const auto other_ctx = aegis::DatabaseAuditContext::create(key_error);
+    REQUIRE(audit_ctx.has_value() && other_ctx.has_value());
+
+    const auto authorize_db = [&](const nlohmann::json& args, const aegis::Policy& p) {
+        aegis::ToolRequest req;
+        req.tool = "database.query";
+        req.arguments = args;
+        return aegis::authorize_tool(req, p, aegis::TestAccess::key(*audit_ctx));
+    };
+
+    const std::string path = base + "/authorizer-sample.db";
+    const std::string other = base + "/authorizer-other.db";
+    write_text(path, "nonempty database placeholder");
+    write_text(other, "another database placeholder");
+    REQUIRE(::chmod(path.c_str(), 0600) == 0);
+    REQUIRE(::chmod(other.c_str(), 0600) == 0);
+
+    const aegis::Policy policy = database_policy_for(path);
+    const std::string secret_sql = "SELECT secret_col FROM private_table WHERE token = ?";
+    const std::string secret_param = "never-audit-this-secret-value";
+    const nlohmann::json valid = {
+        {"path", path},
+        {"sql", secret_sql}
+    };
+
+    {
+        const Result result = authorize_db(valid, policy);
+        CHECK(consistent(result));
+        REQUIRE(result.decision() == Decision::Allow);
+        CHECK(result.grant() == nullptr);
+        CHECK(result.stat_grant() == nullptr);
+        CHECK(result.list_grant() == nullptr);
+        CHECK(result.database_grant() != nullptr);
+        CHECK(!aegis::TestAccess::database_grant_fd_nonblocking(*result.database_grant()));
+        const auto& norm = result.normalized_arguments();
+        CHECK(norm.at("path") == path);
+        CHECK(norm.at("sql_bytes") == secret_sql.size());
+        CHECK(norm.at("parameter_count") == 0);
+        CHECK(norm.at("parameter_bytes") == 0);
+        REQUIRE(norm.contains("query_digest") && norm.at("query_digest").is_string());
+        const std::string digest = norm.at("query_digest").get<std::string>();
+        CHECK(digest.size() == std::string("hmac-sha256:").size() + 64);
+        CHECK(digest.rfind("hmac-sha256:", 0) == 0);
+        CHECK(!norm.contains("sql"));
+        CHECK(!norm.contains("parameters"));
+        const std::string norm_dump = norm.dump();
+        CHECK(norm_dump.find("secret_col") == std::string::npos);
+        CHECK(norm_dump.find("private_table") == std::string::npos);
+        CHECK(result.resource_labels() ==
+              std::vector<std::string>{"database.query:" + path});
+        CHECK(digest == audit_ctx->digest(secret_sql, {}));
+        CHECK(digest != other_ctx->digest(secret_sql, {}));
+    }
+
+    // Missing audit context must fail closed for database.query.
+    {
+        const Result no_ctx = authorize("database.query", valid, policy);
+        CHECK(no_ctx.decision() == Decision::Deny);
+        CHECK(no_ctx.reason() == "database audit key is not available");
+        CHECK(no_ctx.database_grant() == nullptr);
+    }
+
+    // Empty parameter array, max count, max single param, and max total param boundaries.
+    {
+        CHECK(authorize_db(
+            {{"path", path}, {"sql", "SELECT 1"}, {"parameters", nlohmann::json::array()}},
+            policy).decision() == Decision::Allow);
+
+        nlohmann::json max_count = nlohmann::json::array();
+        for (std::size_t i = 0; i < aegis::MAX_SQL_PARAMETERS; ++i) max_count.push_back(nullptr);
+        CHECK(authorize_db(
+            {{"path", path}, {"sql", "SELECT 1"}, {"parameters", max_count}},
+            policy).decision() == Decision::Allow);
+
+        const std::string max_param(aegis::MAX_PARAMETER_BYTES, 'p');
+        CHECK(authorize_db(
+            {{"path", path}, {"sql", "SELECT ?"}, {"parameters", nlohmann::json::array({max_param})}},
+            policy).decision() == Decision::Allow);
+        CHECK(authorize_db(
+            {{"path", path}, {"sql", "SELECT ?,?,?,?"},
+             {"parameters", nlohmann::json::array({max_param, max_param, max_param, max_param})}},
+            policy).decision() == Decision::Allow);
+    }
+
+    // Parameters are validated, digested with the audit key, and never logged raw.
+    {
+        const Result with_params = authorize_db(
+            {{"path", path},
+             {"sql", secret_sql},
+             {"parameters", nlohmann::json::array({secret_param, 7, nullptr, 1.5})}},
+            policy);
+        CHECK(consistent(with_params));
+        REQUIRE(with_params.decision() == Decision::Allow);
+        const auto& norm = with_params.normalized_arguments();
+        CHECK(!norm.contains("sql"));
+        CHECK(!norm.contains("parameters"));
+        CHECK(norm.at("parameter_count") == 4);
+        CHECK(norm.at("parameter_bytes") == secret_param.size() + 8 + 0 + 8);
+        const std::string norm_dump = norm.dump();
+        CHECK(norm_dump.find(secret_param) == std::string::npos);
+        CHECK(norm_dump.find("private_table") == std::string::npos);
+
+        const Result different_params = authorize_db(
+            {{"path", path},
+             {"sql", secret_sql},
+             {"parameters", nlohmann::json::array({"other-value", 7, nullptr, 1.5})}},
+            policy);
+        REQUIRE(different_params.decision() == Decision::Allow);
+        CHECK(norm.at("query_digest") !=
+              different_params.normalized_arguments().at("query_digest"));
+    }
+
+    // Exact MAX_SQL_BYTES is accepted.
+    {
+        const Result exact_sql = authorize_db(
+            {{"path", path}, {"sql", std::string(aegis::MAX_SQL_BYTES, 'x')}},
+            policy);
+        CHECK(exact_sql.decision() == Decision::Allow);
+        CHECK(exact_sql.normalized_arguments().at("sql_bytes") == aegis::MAX_SQL_BYTES);
+    }
+
+    // DatabaseGrant lifecycle, self-move, overwritten-fd close, SSO wipe, and leak check.
+    {
+        const std::size_t before = open_descriptors();
+        CHECK(aegis::TestAccess::database_grant_lifecycle_checks(policy, path, *audit_ctx));
+        CHECK(open_descriptors() == before);
+    }
+
+    {
+        aegis::Policy absent;
+        const Result result = authorize_db(valid, absent);
+        CHECK(result.decision() == Decision::Deny);
+        CHECK(result.reason() == "database read-only scope is not configured");
+        CHECK(result.database_grant() == nullptr);
+    }
+
+    {
+        const Result result = authorize_db({{"path", other}, {"sql", "SELECT 1"}}, policy);
+        CHECK(result.decision() == Decision::Deny);
+        CHECK(result.reason() ==
+              "database path does not match a configured read-only database");
+        CHECK(result.database_grant() == nullptr);
+    }
+
+    nlohmann::json too_many_params = nlohmann::json::array();
+    for (std::size_t i = 0; i <= aegis::MAX_SQL_PARAMETERS; ++i) {
+        too_many_params.push_back(nullptr);
+    }
+    const std::string max_param(aegis::MAX_PARAMETER_BYTES, 'p');
+    const std::vector<nlohmann::json> malformed = {
+        nlohmann::json::object(),
+        nlohmann::json::array({path, "SELECT 1"}),
+        {{"path", path}},
+        {{"sql", "SELECT 1"}},
+        {{"path", 1}, {"sql", "SELECT 1"}},
+        {{"path", path}, {"sql", 1}},
+        {{"path", path}, {"sql", "SELECT 1"}, {"parameters", nullptr}},
+        {{"path", path}, {"sql", "SELECT 1"}, {"parameters", "not-array"}},
+        {{"path", path}, {"sql", "SELECT 1"}, {"unexpected", true}},
+        {{"path", path}, {"sql", ""}},
+        {{"path", path}, {"sql", "   \t\r\n\v\f  "}},
+        {{"path", path}, {"sql", std::string("\xc0\xaf", 2)}},
+        {{"path", path}, {"sql", std::string("SELECT 1\0", 9)}},
+        {{"path", path}, {"sql", std::string(aegis::MAX_SQL_BYTES + 1, 'x')}},
+        {{"path", path}, {"sql", "SELECT 1"}, {"parameters", too_many_params}},
+        {{"path", path}, {"sql", "SELECT ?"},
+         {"parameters", nlohmann::json::array({std::string(aegis::MAX_PARAMETER_BYTES + 1, 'p')})}},
+        {{"path", path}, {"sql", "SELECT ?, ?, ?, ?, ?"},
+         {"parameters", nlohmann::json::array({max_param, max_param, max_param, max_param, "x"})}},
+        {{"path", path}, {"sql", "SELECT ?"}, {"parameters", nlohmann::json::array({true})}},
+        {{"path", path}, {"sql", "SELECT ?"}, {"parameters", nlohmann::json::array({nlohmann::json::object()})}},
+        {{"path", path}, {"sql", "SELECT ?"}, {"parameters", nlohmann::json::array({nlohmann::json::array()})}},
+        {{"path", path}, {"sql", "SELECT ?"}, {"parameters", nlohmann::json::array({nlohmann::json::binary({1, 2})})}},
+        {{"path", path}, {"sql", "SELECT ?"},
+         {"parameters", nlohmann::json::array({static_cast<std::uint64_t>(INT64_MAX) + 1ULL})}},
+        {{"path", path}, {"sql", "SELECT ?"},
+         {"parameters", nlohmann::json::array({std::numeric_limits<double>::quiet_NaN()})}},
+        {{"path", path}, {"sql", "SELECT ?"},
+         {"parameters", nlohmann::json::array({std::numeric_limits<double>::infinity()})}},
+        {{"path", path}, {"sql", "SELECT ?"}, {"parameters", nlohmann::json::array({std::string("\xed\xa0\x80", 3)})}},
+        {{"path", path}, {"sql", "SELECT ?"}, {"parameters", nlohmann::json::array({std::string("a\0b", 3)})}},
+        {{"path", "relative.db"}, {"sql", "SELECT 1"}},
+        {{"path", base + "/a\nb.db"}, {"sql", "SELECT 1"}},
+        {{"path", base + "/a\rb.db"}, {"sql", "SELECT 1"}},
+        {{"path", base + "/a\tb.db"}, {"sql", "SELECT 1"}},
+        {{"path", base + "/a\x1b" "b.db"}, {"sql", "SELECT 1"}},
+        {{"path", base + "/a\x7f" "b.db"}, {"sql", "SELECT 1"}},
+        {{"path", base + std::string("/a\0b.db", 7)}, {"sql", "SELECT 1"}}
+    };
+
+    for (const auto& arguments : malformed) {
+        const Result result = authorize_db(arguments, policy);
+        CHECK_MSG(result.decision() == Decision::Deny,
+                  "malformed database request must be denied");
+        CHECK(result.database_grant() == nullptr);
+        CHECK(!result.normalized_arguments().contains("sql"));
+        CHECK(!result.normalized_arguments().contains("parameters"));
+    }
+
+    // Post-policy-load permission widening (group/world writable) must fail closed.
+    {
+        REQUIRE(::chmod(path.c_str(), 0620) == 0);
+        CHECK(authorize_db(valid, policy).decision() == Decision::Deny);
+        REQUIRE(::chmod(path.c_str(), 0602) == 0);
+        CHECK(authorize_db(valid, policy).decision() == Decision::Deny);
+        REQUIRE(::chmod(path.c_str(), 0600) == 0);
+        CHECK(authorize_db(valid, policy).decision() == Decision::Allow);
+    }
+
+    // Hard-linked database file (link count != 1) must fail closed.
+    {
+        const std::string hard_a = base + "/authorizer-hard-a.db";
+        const std::string hard_b = base + "/authorizer-hard-b.db";
+        write_text(hard_a, "nonempty");
+        REQUIRE(::chmod(hard_a.c_str(), 0600) == 0);
+        const aegis::Policy hard_policy = database_policy_for(hard_a);
+        fs::create_hard_link(hard_a, hard_b);
+        const Result result = authorize_db({{"path", hard_a}, {"sql", "SELECT 1"}}, hard_policy);
+        CHECK(result.decision() == Decision::Deny);
+        CHECK(result.reason() ==
+              "database file could not be opened with the configured identity");
+        CHECK(result.database_grant() == nullptr);
+    }
+
+    // Exact MAX_DATABASE_BYTES accepted; MAX_DATABASE_BYTES + 1 denied.
+    {
+        const std::string exact_db = base + "/authorizer-exact-max.db";
+        write_text(exact_db, "x");
+        REQUIRE(::chmod(exact_db.c_str(), 0600) == 0);
+        fs::resize_file(exact_db, aegis::MAX_DATABASE_BYTES);
+        const aegis::Policy exact_policy = database_policy_for(exact_db);
+        CHECK(authorize_db({{"path", exact_db}, {"sql", "SELECT 1"}}, exact_policy).decision() == Decision::Allow);
+
+        const std::string big_db = base + "/authorizer-too-big.db";
+        write_text(big_db, "x");
+        REQUIRE(::chmod(big_db.c_str(), 0600) == 0);
+        fs::resize_file(big_db, aegis::MAX_DATABASE_BYTES + 1);
+        const aegis::Policy big_policy = database_policy_for(big_db);
+        CHECK(authorize_db({{"path", big_db}, {"sql", "SELECT 1"}}, big_policy).decision() == Decision::Deny);
+    }
+
+    // A configured pathname replaced with a different inode must fail closed.
+    const std::string replacement = base + "/authorizer-replacement.db";
+    write_text(replacement, "replacement file");
+    REQUIRE(::chmod(replacement.c_str(), 0600) == 0);
+    fs::rename(replacement, path);
+
+    {
+        const Result result = authorize_db(valid, policy);
+        CHECK(result.decision() == Decision::Deny);
+        CHECK(result.reason() ==
+              "database file could not be opened with the configured identity");
+        CHECK(result.database_grant() == nullptr);
+    }
+
+    // A symlink at the configured pathname must also fail closed.
+    fs::remove(path);
+    fs::create_symlink(other, path);
+    {
+        const Result result = authorize_db(valid, policy);
+        CHECK(result.decision() == Decision::Deny);
+        CHECK(result.database_grant() == nullptr);
+    }
+}
+
+void test_stat_and_list_authorization(const Fixture& f) {
+    // Scope directory itself: stat and list allowed, read denied.
+    {
+        const Result st = authorize("filesystem.stat", {{"path", f.scope}}, f.policy);
+        CHECK(consistent(st));
+        REQUIRE(st.decision() == Decision::Allow);
+        CHECK(st.stat_grant() != nullptr);
+        CHECK(st.resource_labels() == std::vector<std::string>{"filesystem.stat:" + f.scope});
+
+        const Result ls = authorize("filesystem.list", {{"path", f.scope}}, f.policy);
+        CHECK(consistent(ls));
+        REQUIRE(ls.decision() == Decision::Allow);
+        CHECK(ls.list_grant() != nullptr);
+        CHECK(ls.resource_labels() == std::vector<std::string>{"filesystem.list:" + f.scope});
+
+        const Result rd = authorize("filesystem.read", {{"path", f.scope}}, f.policy);
+        CHECK(consistent(rd));
+        CHECK(rd.decision() == Decision::Deny);
+    }
+
+    // Regular file: stat allowed, list denied.
+    {
+        const std::string file = f.scope + "/report.txt";
+        const Result st = authorize("filesystem.stat", {{"path", file}}, f.policy);
+        CHECK(consistent(st));
+        REQUIRE(st.decision() == Decision::Allow);
+        CHECK(st.stat_grant() != nullptr);
+
+        const Result ls = authorize("filesystem.list", {{"path", file}}, f.policy);
+        CHECK(consistent(ls));
+        CHECK(ls.decision() == Decision::Deny);
+    }
+
+    // Symlink, FIFO, missing, outside, traversal, and control chars denied.
+    const std::string fifo = f.scope + "/fifo-stat-test";
+    ::unlink(fifo.c_str());
+    REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+    for (const char* tool : {"filesystem.stat", "filesystem.list"}) {
+        for (const std::string& bad_path : {
+                 fifo,
+                 f.scope + "/missing",
+                 f.outside + "/secret.txt",
+                 f.scope + "/sub/../../outside/secret.txt",
+                 f.scope + "/a\nb",
+                 f.scope + "/a\x7f" "b"}) {
+            const Result res = authorize(tool, {{"path", bad_path}}, f.policy);
+            CHECK(consistent(res));
+            CHECK_MSG(res.decision() == Decision::Deny,
+                      std::string(tool) + " must deny " + bad_path);
+        }
+    }
+    ::unlink(fifo.c_str());
+}
+
+void test_shell_authorization() {
+    const std::string exe = base + "/auth-shell-exe";
+    fs::copy_file("/usr/bin/echo", exe, fs::copy_options::overwrite_existing);
+    REQUIRE(::chmod(exe.c_str(), 0700) == 0);
+    struct stat st {};
+    REQUIRE(::stat(exe.c_str(), &st) == 0);
+
+    aegis::Policy policy;
+    policy.shell_commands = std::vector<aegis::AllowedShellCommand>{
+        {exe, st.st_dev, st.st_ino, 2, {"--ok", "hello"}, true}
+    };
+
+    std::string ctx_err;
+    auto audit_ctx = aegis::DatabaseAuditContext::create(ctx_err);
+    REQUIRE(audit_ctx.has_value());
+
+    auto auth = [&](const nlohmann::json& arguments, const aegis::Policy& p,
+                    bool with_ctx = true) {
+        aegis::ToolRequest req;
+        req.tool = "shell.run";
+        req.arguments = arguments;
+        return aegis::authorize_tool(
+            req, p, with_ctx ? aegis::TestAccess::key(*audit_ctx)
+                             : aegis::TestAccess::key());
+    };
+
+    // Valid invocation produces ShellGrant and keyed digest with no raw args/stdin.
+    const std::string secret_arg = "hello";
+    const std::string secret_stdin = "SECRET-STDIN-TOKEN-123";
+    const Result ok = auth(
+        {{"command", exe}, {"args", {"--ok", secret_arg}}, {"stdin", secret_stdin}},
+        policy);
+    CHECK(ok.decision() == Decision::Allow);
+    CHECK(ok.shell_grant() != nullptr);
+    CHECK(ok.grant() == nullptr && ok.database_grant() == nullptr);
+    const std::string norm = ok.normalized_arguments().dump();
+    CHECK(norm.find("hmac-sha256:") != std::string::npos);
+    CHECK(norm.find(secret_stdin) == std::string::npos);
+    CHECK(norm.find("--ok") == std::string::npos);
+    CHECK(ok.normalized_arguments().at("arg_count") == 2);
+    CHECK(ok.normalized_arguments().at("stdin_bytes") == secret_stdin.size());
+    CHECK(ok.resource_labels() == std::vector<std::string>{"shell.run:" + exe});
+
+    // Missing audit context fails closed.
+    CHECK(auth({{"command", exe}}, policy, false).decision() == Decision::Deny);
+
+    // Missing policy fails closed.
+    CHECK(auth({{"command", exe}}, aegis::Policy{}).decision() == Decision::Deny);
+
+    // Unallowlisted executable, disallowed arg, too many args, extra keys, control chars,
+    // shell command strings, script paths, and combined-flag smuggling.
+    CHECK(auth({{"command", "/usr/bin/id"}}, policy).decision() == Decision::Deny);
+    CHECK(auth({{"command", exe}, {"args", {"--bad"}}}, policy).decision() == Decision::Deny);
+    CHECK(auth({{"command", exe}, {"args", {"--ok", "hello", "--ok"}}}, policy).decision() ==
+          Decision::Deny);
+    CHECK(auth({{"command", exe}, {"args", {"hello; id"}}}, policy).decision() == Decision::Deny);
+    CHECK(auth({{"command", exe}, {"args", {"$(id)"}}}, policy).decision() == Decision::Deny);
+    CHECK(auth({{"command", exe}, {"args", {"/tmp/evil.sh"}}}, policy).decision() == Decision::Deny);
+    CHECK(auth({{"command", exe}, {"args", {"--ok --bad"}}}, policy).decision() == Decision::Deny);
+    CHECK(auth({{"command", exe}, {"env", {{"X", "1"}}}}, policy).decision() == Decision::Deny);
+    CHECK(auth({{"command", exe}, {"cwd", "/tmp"}}, policy).decision() == Decision::Deny);
+    CHECK(auth({{"command", exe + "\n"}}, policy).decision() == Decision::Deny);
+    CHECK(auth({{"command", exe}, {"stdin", std::string("a\0b", 3)}}, policy).decision() ==
+          Decision::Deny);
+    CHECK(auth({{"command", exe}, {"args", {std::string("\xc0\xaf", 2)}}}, policy).decision() ==
+          Decision::Deny);
+
+    // Defense-in-depth on programmatically constructed Policy:
+    // 1. max_args > 0 with empty allowed_args denied.
+    {
+        aegis::Policy wildcard = policy;
+        (*wildcard.shell_commands)[0].allowed_args.clear();
+        CHECK(auth({{"command", exe}, {"args", {"hello"}}}, wildcard).decision() == Decision::Deny);
+        CHECK(auth({{"command", exe}}, wildcard).decision() == Decision::Deny);
+    }
+    // 2. Dangerous interpreter flag denied even if placed in allowed_args programmatically.
+    {
+        aegis::Policy flagged = policy;
+        (*flagged.shell_commands)[0].allowed_args.push_back("-c");
+        (*flagged.shell_commands)[0].allowed_args.push_back("--eval=1");
+        CHECK(auth({{"command", exe}, {"args", {"-c"}}}, flagged).decision() == Decision::Deny);
+        CHECK(auth({{"command", exe}, {"args", {"--eval=1"}}}, flagged).decision() == Decision::Deny);
+    }
+    // 3. Blocked interpreter basename denied even if placed in Policy programmatically.
+    {
+        const std::string bash_copy = base + "/bash";
+        fs::copy_file("/usr/bin/echo", bash_copy, fs::copy_options::overwrite_existing);
+        REQUIRE(::chmod(bash_copy.c_str(), 0700) == 0);
+        struct stat bst {};
+        REQUIRE(::stat(bash_copy.c_str(), &bst) == 0);
+        aegis::Policy interp_policy;
+        interp_policy.shell_commands = std::vector<aegis::AllowedShellCommand>{
+            {bash_copy, bst.st_dev, bst.st_ino, 0, {}, false}
+        };
+        CHECK(auth({{"command", bash_copy}}, interp_policy).decision() == Decision::Deny);
+    }
+    // 4. Non-ELF (#!) script denied even if placed in Policy programmatically.
+    {
+        const std::string script = base + "/script-wrapper";
+        write_text(script, "#!/bin/true\n");
+        REQUIRE(::chmod(script.c_str(), 0700) == 0);
+        struct stat sst {};
+        REQUIRE(::stat(script.c_str(), &sst) == 0);
+        aegis::Policy script_policy;
+        script_policy.shell_commands = std::vector<aegis::AllowedShellCommand>{
+            {script, sst.st_dev, sst.st_ino, 0, {}, false}
+        };
+        CHECK(auth({{"command", script}}, script_policy).decision() == Decision::Deny);
+    }
+
+    // allow_stdin = false rejects non-empty stdin, permits empty/absent.
+    aegis::Policy no_stdin = policy;
+    (*no_stdin.shell_commands)[0].allow_stdin = false;
+    CHECK(auth({{"command", exe}, {"stdin", "data"}}, no_stdin).decision() == Decision::Deny);
+    CHECK(auth({{"command", exe}, {"stdin", ""}}, no_stdin).decision() == Decision::Allow);
+
+    // Post-policy-load chmod to group-writable fails closed.
+    REQUIRE(::chmod(exe.c_str(), 0720) == 0);
+    CHECK(auth({{"command", exe}}, policy).decision() == Decision::Deny);
+    REQUIRE(::chmod(exe.c_str(), 0700) == 0);
+    CHECK(auth({{"command", exe}}, policy).decision() == Decision::Allow);
 }
 
 void test_argument_shapes(const Fixture& f) {
@@ -599,6 +1105,42 @@ void test_defaults_and_directory_helpers() {
     CHECK(!aegis::open_verified_directory(file_as_dir, untouched, error));
 }
 
+void test_policy_limits_validation(const Fixture& f) {
+    aegis::Policy min_policy = f.policy;
+    min_policy.limits.cpu_seconds = {aegis::MIN_CPU_SECONDS, true};
+    min_policy.limits.memory_mb = {aegis::MIN_MEMORY_MB, true};
+    min_policy.limits.max_processes = {aegis::MIN_MAX_PROCESSES, true};
+    min_policy.limits.max_file_size_kb = {aegis::MIN_MAX_FILE_SIZE_KB, true};
+    min_policy.limits.max_open_files = {aegis::MIN_MAX_OPEN_FILES, true};
+    CHECK(read_path(f.scope + "/report.txt", min_policy).decision() == Decision::Allow);
+
+    aegis::Policy max_policy = f.policy;
+    max_policy.limits.cpu_seconds = {aegis::MAX_CPU_SECONDS, true};
+    max_policy.limits.memory_mb = {aegis::MAX_MEMORY_MB, true};
+    max_policy.limits.max_processes = {aegis::MAX_MAX_PROCESSES, true};
+    max_policy.limits.max_file_size_kb = {aegis::MAX_MAX_FILE_SIZE_KB, true};
+    max_policy.limits.max_open_files = {aegis::MAX_MAX_OPEN_FILES, true};
+    CHECK(read_path(f.scope + "/report.txt", max_policy).decision() == Decision::Allow);
+
+    for (int which = 0; which < 10; ++which) {
+        aegis::Policy bad = f.policy;
+        switch (which) {
+            case 0: bad.limits.cpu_seconds = {aegis::MIN_CPU_SECONDS - 1, true}; break;
+            case 1: bad.limits.cpu_seconds = {aegis::MAX_CPU_SECONDS + 1, true}; break;
+            case 2: bad.limits.memory_mb = {aegis::MIN_MEMORY_MB - 1, true}; break;
+            case 3: bad.limits.memory_mb = {aegis::MAX_MEMORY_MB + 1, true}; break;
+            case 4: bad.limits.max_processes = {aegis::MIN_MAX_PROCESSES - 1, true}; break;
+            case 5: bad.limits.max_processes = {aegis::MAX_MAX_PROCESSES + 1, true}; break;
+            case 6: bad.limits.max_file_size_kb = {aegis::MIN_MAX_FILE_SIZE_KB - 1, true}; break;
+            case 7: bad.limits.max_file_size_kb = {aegis::MAX_MAX_FILE_SIZE_KB + 1, true}; break;
+            case 8: bad.limits.max_open_files = {aegis::MIN_MAX_OPEN_FILES - 1, true}; break;
+            case 9: bad.limits.max_open_files = {aegis::MAX_MAX_OPEN_FILES + 1, true}; break;
+        }
+        const aegis::AuthorizationResult res = read_path(f.scope + "/report.txt", bad);
+        CHECK(res.decision() == Decision::Deny && !res.grant());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -617,13 +1159,18 @@ int main() {
     test_unsafe_targets(f);
     test_lexical_rejections(f);
     test_tool_names(f);
+    test_stat_and_list_authorization(f);
+    test_database_authorization();
+    test_shell_authorization();
     test_argument_shapes(f);
     test_directory_replacement();
     test_file_replacement_after_authorization();
     test_multiple_scopes();
     test_defaults_and_directory_helpers();
+    test_policy_limits_validation(f);
 
     std::error_code ignored;
     fs::remove_all(base, ignored);
+    if (!aegis::TestAccess::execution_ticket_checks()) return 1;
     return aegis_test::finish("tool_authorizer tests");
 }

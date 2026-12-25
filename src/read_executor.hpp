@@ -1,6 +1,8 @@
 #pragma once
 
 #include "read_capability.hpp"
+#include "limits.hpp"
+#include "tool_access.hpp"
 
 #include <cstddef>
 #include <string>
@@ -56,6 +58,21 @@ struct ReadResult {
 // truncates the same inode in place, this read observes those changes, and a
 // single result may mix data from before and after such a modification. Callers
 // that need a consistent snapshot must obtain one by other means.
+// Internal bounded pread() helper; production callers must route through
+// isolated_read_bounded() with a single-use ExecutionTicket from Gateway::handle().
+class ReadExecutorAccess {
+private:
+    [[nodiscard]] static ReadResult read_bounded(const ReadGrant& grant);
+
+    friend ReadResult isolated_read_bounded(
+        const ReadGrant& grant, const Limits& limits, const ExecutionTicket& ticket);
+#ifdef AEGIS_TESTING
+    friend ReadResult read_bounded(const ReadGrant& grant);
+#endif
+};
+
+#ifdef AEGIS_TESTING
 [[nodiscard]] ReadResult read_bounded(const ReadGrant& grant);
+#endif
 
 }  // namespace aegis

@@ -6,15 +6,20 @@
 // A test-local pread() wrapper (see "pread() fault injection") makes EINTR, short reads and
 // mid-stream errors deterministic; everything else runs against real files and the real call.
 #include "read_executor.hpp"
+#include "limits.hpp"
 #include "test_check.hpp"
+#include "test_access.hpp"
 #include "tool_authorizer.hpp"
 
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
+#include <csignal>
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
@@ -132,7 +137,7 @@ Authorized grant_for(const std::string& path) {
     request.tool = "filesystem.read";
     request.arguments = {{"path", path}};
 
-    aegis::AuthorizationResult result = aegis::authorize_tool(request, policy);
+    aegis::AuthorizationResult result = aegis::authorize_tool(request, policy, aegis::TestAccess::key());
     REQUIRE(result.decision() == aegis::Decision::Allow);
     REQUIRE(result.grant() != nullptr);
     return Authorized{std::move(result)};
@@ -433,6 +438,72 @@ void test_grant_follows_result_move() {
     CHECK_MSG(inject.calls > 0, "the moved grant was really read");
 }
 
+void test_worker_limit_enforcement_options() {
+    // Verify LimitEnforcementOptions used by filesystem workers:
+    // RLIMIT_NPROC=0, RLIMIT_FSIZE=0, RLIMIT_CORE=0, RLIMIT_STACK=8 MiB.
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        aegis::Limits limits;
+        limits.cpu_seconds = {2, true};
+        limits.memory_mb = {128, true};
+        limits.max_processes = {4, ::getuid() != 0};
+        limits.max_file_size_kb = {64, true};
+        limits.max_open_files = {16, true};
+
+        aegis::LimitEnforcementOptions opts;
+        opts.forbid_processes = true;
+        opts.forbid_file_writes = true;
+        opts.stack_bytes = 8ULL * 1024ULL * 1024ULL;
+
+        std::string detail;
+        if (!aegis::apply_limits(limits, opts, detail)) _exit(10);
+
+        struct rlimit r{};
+        if (::getrlimit(RLIMIT_NPROC, &r) != 0 || r.rlim_cur != 0 || r.rlim_max != 0) _exit(11);
+        if (::getrlimit(RLIMIT_FSIZE, &r) != 0 || r.rlim_cur != 0 || r.rlim_max != 0) _exit(12);
+        if (::getrlimit(RLIMIT_CORE, &r) != 0 || r.rlim_cur != 0 || r.rlim_max != 0) _exit(13);
+        if (::getrlimit(RLIMIT_STACK, &r) != 0 || r.rlim_max > opts.stack_bytes) _exit(14);
+
+        const pid_t f = ::fork();
+        if (f == 0) _exit(99);
+        if (f >= 0 || errno != EAGAIN) _exit(15);
+
+        std::signal(SIGXFSZ, SIG_IGN);
+        const std::string fpath = base + "/fsize_zero.bin";
+        const int fd = ::open(fpath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) _exit(16);
+        const char byte = 'x';
+        const ssize_t w = ::write(fd, &byte, 1);
+        const int werr = errno;
+        ::close(fd);
+        if (w != -1 || werr != EFBIG) _exit(17);
+        _exit(0);
+    }
+    int st = 0;
+    REQUIRE(::waitpid(pid, &st, 0) == pid);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+    // Lowered inherited hard limits fail validate_limits_against_current() when required.
+    const auto check_hard_reject = [](int res, rlim_t cap, const aegis::Limits& lim) {
+        const pid_t p = ::fork();
+        REQUIRE(p >= 0);
+        if (p == 0) {
+            const struct rlimit low{cap, cap};
+            if (::setrlimit(res, &low) != 0) _exit(90);
+            std::string err;
+            _exit(aegis::validate_limits_against_current(lim, err) ? 1 : 0);
+        }
+        int s = 0;
+        REQUIRE(::waitpid(p, &s, 0) == p);
+        return WIFEXITED(s) && WEXITSTATUS(s) == 0;
+    };
+    { aegis::Limits l; l.max_open_files = {32, true}; CHECK(check_hard_reject(RLIMIT_NOFILE, 24, l)); }
+    { aegis::Limits l; l.cpu_seconds = {2, true}; CHECK(check_hard_reject(RLIMIT_CPU, 1, l)); }
+    { aegis::Limits l; l.max_file_size_kb = {16, true}; CHECK(check_hard_reject(RLIMIT_FSIZE, 4096, l)); }
+    { aegis::Limits l; l.memory_mb = {512, true}; CHECK(check_hard_reject(RLIMIT_AS, 256ULL * 1024ULL * 1024ULL, l)); }
+}
+
 }  // namespace
 
 int main() {
@@ -455,6 +526,7 @@ int main() {
     test_eintr_and_partial_reads();
     test_error_after_partial_data();
     test_grant_follows_result_move();
+    test_worker_limit_enforcement_options();
 
     std::error_code ignored;
     fs::remove_all(base, ignored);

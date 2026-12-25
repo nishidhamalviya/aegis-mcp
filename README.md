@@ -161,9 +161,55 @@ Not tested: external network traffic, partial namespace failure, other architect
 The tool request parser, authorizer, security event recorder and Tool Gateway are
 built and tested by CTest. The separate `aegis_gateway` executable provides the
 production request-dispatch path; these components are **not linked into `sandbox`**.
-The Gateway currently supports `filesystem.read`; `shell.run` and `database.query`
-remain denied. The sandbox layers above (seccomp, Landlock, namespaces, rlimits)
-are unchanged and remain independently effective.
+The Gateway currently supports `filesystem.read`, `filesystem.stat`, `filesystem.list`,
+`database.query`, and `shell.run`:
+- `filesystem.read`, `filesystem.stat`, and `filesystem.list` each take `{"path": ...}`
+  (stat and list may name a scope directory itself) and require `filesystem.read_only`
+  policy authorization. Listing returns names (base64) and types, at most 1000 entries
+  or 64 KiB, not recursive; which entries survive truncation depends on filesystem order.
+- `database.query` requires `--db-worker ABSOLUTE_EXE` at `aegis_gateway` startup and
+  `databases` policy authorization, and executes read-only queries in the isolated
+  `aegis_db_worker` process against a sealed immutable snapshot.
+- `shell.run` requires `shell.commands` policy configuration and authorization, and
+  executes the pinned binary in an isolated `shell.run` worker.
+
+Each tool runs in an isolated worker with its own seccomp profile, namespaces,
+Landlock rules, and resource limits.
+
+**Gateway CLI and `--db-worker` requirements.** `aegis_gateway` is invoked as:
+
+    aegis_gateway --policy FILE --audit-log ABSOLUTE_FILE --request-state ABSOLUTE_DIR [--db-worker ABSOLUTE_EXE]
+
+- `--db-worker ABSOLUTE_EXE` specifies the path to `aegis_db_worker` used to execute
+  `database.query` requests. At startup, `aegis_gateway` opens and pins the binary
+  with `openat2` (`RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`, `O_NOFOLLOW | O_CLOEXEC`)
+  and re-verifies it before each execution.
+- The worker executable must be a regular file (`S_ISREG`) with a single hard link
+  (`st_nlink == 1`), non-empty size, owned by the gateway's UID or `root`, with
+  executable permission set, no setuid/setgid bits (`S_ISUID | S_ISGID == 0`), and
+  not group- or world-writable (`S_IWGRP | S_IWOTH == 0`).
+- `aegis_db_worker` is **not** a standalone query service: if invoked directly without
+  supervisor-provided descriptors (fd 3: sealed immutable `memfd` snapshot with
+  `F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL`; fd 4: `O_RDONLY` request
+  FIFO; fd 5: `O_WRONLY` response FIFO), it fails closed immediately.
+
+**`shell.run` executable requirements.**
+- Commands must be explicitly allowlisted under `shell.commands` in the policy and
+  opened without symlinks or mount crossings; the target must be a regular file owned
+  by the gateway's UID or `root`, non-empty, executable, without setuid/setgid bits,
+  and not group- or world-writable, matching the pinned device, inode, and size.
+- Executables must be bounded ELF64 little-endian binaries (`ET_EXEC` or `ET_DYN`,
+  at most 64 MiB; `#!` scripts and non-ELF wrappers are rejected).
+- Known shells, scripting runtimes, command-dispatch wrappers, compilers, editors,
+  and network/file-mutation tools are rejected by basename.
+- Dynamically linked binaries must use a trusted `x86_64` `PT_INTERP`
+  (`/lib64/ld-linux-x86-64.so.2`, `/usr/lib64/ld-linux-x86-64.so.2`,
+  `/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2`, or
+  `/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2`), at most 32 safe `DT_NEEDED`
+  SONAMEs, and no `DT_RPATH`, `DT_RUNPATH`, `DT_AUDIT`, or `DT_DEPAUDIT` entries.
+- Workers execute the pinned descriptor via `execveat(..., AT_EMPTY_PATH)` with an
+  empty environment (`envp = {nullptr}`), no `/bin/sh -c`, no `PATH` lookup, and
+  read-only library-only Landlock plus seccomp.
 
 **The Gateway owns the audit-before-execution invariant.** Its request flow claims
 the request ID, validates and authorizes the request, durably records a Pending
@@ -204,12 +250,33 @@ tamper-proofing:** the same user or root can edit, truncate or replace the file.
 Detecting that needs a hash chain anchored outside the file, or an append-only
 attribute set by root; neither exists yet. A log directly under `/tmp` is refused.
 
+**Code-enforced controls vs. deployment assumptions.**
+- *Code-enforced controls:*
+  - `Gateway::handle()` enforces request-ID deduplication, policy authorization, and
+    durable `Pending` audit logging before execution; production C++ callers cannot
+    invoke `authorize_tool()`, `run_isolated()`, or low-level `*Access` helpers, nor
+    construct `AuthorizationKey`, `ExecutionTicket`, or `*Grant` capabilities.
+  - All production tool executors (`isolated_read_bounded`, `isolated_stat`,
+    `isolated_list`, `isolated_database_query`, `isolated_shell_run`) require a valid,
+    single-use, tool-bound `ExecutionTicket` and run in isolated workers with
+    namespaces, `die_with_parent()`, `close_range`, Landlock, seccomp, rlimits, and
+    empty worker environments.
+  - `aegis_gateway` rejects `--audit-log` and `--request-state` paths inside any
+    `filesystem.read_only` scope.
+- *Deployment assumptions (not enforced by this repository):*
+  - `aegis_gateway` itself is an unsandboxed control process. Deploy it under a
+    dedicated unprivileged service identity with minimal filesystem access and no
+    unrelated secrets, and expose it to untrusted agents only over a controlled
+    `stdin`/`stdout` or IPC boundary.
+  - Place `--policy`, `--audit-log`, and `--request-state` outside all tool scopes in
+    directories owned by the service user (or `root`) and not group/world-writable;
+    ensure `aegis_db_worker` and any `shell.commands` executables satisfy the ownership
+    and permission requirements above.
+  - The host kernel must support unprivileged user, mount, network, and PID
+    namespaces, `pidfd_open`, `PR_SET_PDEATHSIG`, `close_range`, seccomp, and
+    Landlock ABI >= 5 (otherwise workers fail closed).
+
 **Known limitations.**
-- The audit-before-execution guarantee belongs to the Gateway, not to the standalone
-  authorization or read APIs. Direct calls to `authorize_tool()`, `read_bounded()`
-  or `isolated_read_bounded()` do not create or verify a durable Pending audit event.
-  Applications requiring audited execution must route requests through
-  `Gateway::handle()` and must not expose a bypass around that dispatch path.
 - A grant retains the already-opened authorized file descriptor. Renaming or replacing
   its pathname does not redirect the existing grant; new requests against a replaced
   policy directory are denied.
@@ -219,12 +286,6 @@ attribute set by root; neither exists yet. A log directly under `/tmp` is refuse
   separate subvolume) denies files on that mount.
 - Request identifiers must start with a letter or digit; a UTF-8 BOM is rejected.
 - `SecurityEvent` takes its timestamp when constructed, with one-second resolution.
-- The `aegis_gateway` control process is not itself sandboxed. Only the
-  filesystem-read worker receives the isolation controls described above.
-  Deployment must run the Gateway under a dedicated unprivileged service
-  identity with minimal filesystem access and no unrelated secrets, and expose
-  it to agents only through a controlled stdin/stdout or IPC boundary. This
-  repository does not currently enforce that deployment isolation.
 
 **Running the Milestone 4 tests.** Run as a normal user.
 

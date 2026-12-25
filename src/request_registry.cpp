@@ -8,12 +8,23 @@
 
 #include <cerrno>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 namespace aegis {
 namespace {
 
 constexpr std::size_t MAX_ID_BYTES = 128;
+constexpr int MAX_OPENAT_EINTR_RETRIES = 8;
+
+int openat_retry_eintr(int dirfd, const char* path, int flags, mode_t mode = 0) noexcept {
+    for (int attempt = 0; attempt < MAX_OPENAT_EINTR_RETRIES; ++attempt) {
+        const int fd = ::openat(dirfd, path, flags, mode);
+        if (fd >= 0 || errno != EINTR) return fd;
+    }
+    errno = EINTR;
+    return -1;
+}
 
 bool is_alphanumeric(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
@@ -72,8 +83,13 @@ RequestRegistry::RequestRegistry(const std::string& directory) {
     }
 
     // open_dir_no_symlinks() returns an O_PATH descriptor, which cannot be fsync()ed.
-    UniqueFd readable(::openat(pinned.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    if (!readable.valid() || !private_directory(readable.get())) {
+    UniqueFd readable(openat_retry_eintr(pinned.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!readable.valid()) {
+        throw std::system_error(
+            errno, std::generic_category(),
+            "Cannot open request state directory for synchronization");
+    }
+    if (!private_directory(readable.get())) {
         throw std::runtime_error(
             "Request state directory must be owned by the current user with mode 0700");
     }
@@ -87,8 +103,9 @@ RequestRegistry::Claim RequestRegistry::claim(const std::string& request_id) noe
         return Claim::Error;
     }
 
-    UniqueFd marker(::openat(directory_.get(), request_id.c_str(),
-                             O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+    UniqueFd marker(openat_retry_eintr(directory_.get(), request_id.c_str(),
+                                       O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                                       0600));
     if (!marker.valid()) {
         // Anything already at this name, whatever its type, means "used".
         return errno == EEXIST ? Claim::Duplicate : Claim::Error;

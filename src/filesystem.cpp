@@ -22,8 +22,6 @@ constexpr std::uint64_t FS_IOCTL_DEV = 1ULL << 15;
 
 constexpr int REQUIRED_ABI = 5;
 
-constexpr std::uint64_t FS_RESOLVE_UNIX = 1ULL << 16;
-
 constexpr std::uint64_t ABI5_FS_RIGHTS =
     LANDLOCK_ACCESS_FS_EXECUTE |
     LANDLOCK_ACCESS_FS_WRITE_FILE |
@@ -108,9 +106,13 @@ int open_dir_no_symlinks(const char* path) {
     how.flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
     how.resolve = RESOLVE_NO_SYMLINKS;
 
-    return static_cast<int>(
-        syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how))
-    );
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        const long fd = syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
+        if (fd >= 0) return static_cast<int>(fd);
+        if (errno != EINTR) return -1;
+    }
+    errno = EINTR;
+    return -1;
 }
 
 FsResult restrict_filesystem(
@@ -138,9 +140,6 @@ FsResult restrict_filesystem(
     // All ABI 1-5 filesystem rights are handled.
     landlock_ruleset_attr attr{};
     attr.handled_access_fs = ABI5_FS_RIGHTS;
-    if (abi >= 9)
-        attr.handled_access_fs |= FS_RESOLVE_UNIX;
-
     const int ruleset = static_cast<int>(
         syscall(
             __NR_landlock_create_ruleset,
@@ -288,9 +287,6 @@ FsResult restrict_filesystem_empty() {
 
     landlock_ruleset_attr attr{};
     attr.handled_access_fs = ABI5_FS_RIGHTS;
-    if (abi >= 9)
-        attr.handled_access_fs |= FS_RESOLVE_UNIX;
-
     const int ruleset = static_cast<int>(
         syscall(
             __NR_landlock_create_ruleset,

@@ -152,7 +152,7 @@ target_link_libraries(test_config PRIVATE nlohmann_json::nlohmann_json)
 add_executable(limits_check tests/limits_check.cpp src/limits.cpp)
 target_include_directories(limits_check PRIVATE include)
 target_compile_options(limits_check PRIVATE -Wall -Wextra)
-foreach(name parse directories landlock owner-file owner-directory)
+foreach(name parse directories databases shell landlock owner-file owner-directory)
   add_test(NAME config_${name} COMMAND test_config ${name})
   set_tests_properties(config_${name} PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 30)
 endforeach()
@@ -219,35 +219,136 @@ aegis_m4_test(event_recorder test_event_recorder 240
     events/event_recorder.cpp
     src/filesystem.cpp)
 
+# RequestRegistry deterministic EINTR recovery and bounded-retry tests.
+aegis_m4_test(request_registry_eintr test_request_registry_eintr 30
+    tests/test_request_registry_eintr.cpp
+    src/request_registry.cpp
+    src/filesystem.cpp)
+
 # Tool request schema validation.
 aegis_m4_test(tool_request test_tool_request 60
     tests/test_tool_request.cpp
     src/tool_request.cpp)
 
+# Database limits, parameter validation, and keyed audit digests.
+aegis_m4_test(database_types test_database_types 60
+    tests/test_database_types.cpp
+    src/database_digest.cpp)
+
+# Sealed, immutable SQLite snapshot subsystem (Stage 2).
+# Production targets do not link sqlite3 yet; only the test links it to build
+# real rollback-journal and WAL SQLite fixtures.
+pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
+aegis_m4_test(database_snapshot test_database_snapshot 60
+    tests/test_database_snapshot.cpp
+    src/database_snapshot.cpp
+    src/tool_authorizer.cpp
+    src/database_digest.cpp
+    src/read_capability.cpp
+    src/read_executor.cpp
+    src/filesystem.cpp
+    src/limits.cpp)
+target_include_directories(test_database_snapshot PRIVATE src)
+target_compile_definitions(test_database_snapshot PRIVATE AEGIS_TESTING)
+target_link_libraries(test_database_snapshot PRIVATE PkgConfig::SQLITE3)
+
+# Read-only SQLite execution engine (Stage 3).
+# Isolated from aegis_gateway, supervisor, and existing filesystem workers;
+# only this test (and the future dedicated aegis_db_worker) links sqlite3.
+aegis_m4_test(database_engine test_database_engine 60
+    tests/test_database_engine.cpp
+    src/database_engine.cpp
+    src/database_snapshot.cpp
+    src/tool_authorizer.cpp
+    src/database_digest.cpp
+    src/read_capability.cpp
+    src/read_executor.cpp
+    src/filesystem.cpp
+    src/limits.cpp)
+target_include_directories(test_database_engine PRIVATE src)
+target_compile_definitions(test_database_engine PRIVATE AEGIS_TESTING)
+target_link_libraries(test_database_engine PRIVATE PkgConfig::SQLITE3)
+
+# Dedicated isolated SQLite worker executable (Stage 4).
+# Only aegis_db_worker (and the engine/snapshot/worker tests) link sqlite3;
+# aegis_gateway and existing filesystem workers remain completely SQLite-free.
+add_executable(aegis_db_worker
+    src/database_worker_main.cpp
+    src/database_engine.cpp
+    src/database_snapshot.cpp
+    src/database_protocol.cpp
+    src/database_digest.cpp
+    src/filesystem.cpp
+    src/limits.cpp)
+target_include_directories(aegis_db_worker PRIVATE include src)
+target_compile_options(aegis_db_worker PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_definitions(aegis_db_worker PRIVATE _GLIBCXX_ASSERTIONS)
+target_link_libraries(aegis_db_worker PRIVATE
+    nlohmann_json::nlohmann_json
+    Threads::Threads
+    PkgConfig::SQLITE3
+    PkgConfig::SECCOMP)
+
+# Stage 4 database worker supervisor, protocol, executable-pinning, and sandbox tests.
+# Not using ASan/UBSan by default because sanitizer runtimes conflict with worker seccomp.
+add_executable(test_database_worker
+    tests/test_database_worker.cpp
+    src/database_worker_supervisor.cpp
+    src/database_protocol.cpp
+    src/database_snapshot.cpp
+    src/tool_authorizer.cpp
+    src/database_digest.cpp
+    src/read_capability.cpp
+    src/read_executor.cpp
+    src/filesystem.cpp
+    src/namespaces.cpp
+    src/limits.cpp)
+target_include_directories(test_database_worker PRIVATE include src tests)
+target_compile_options(test_database_worker PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_definitions(test_database_worker PRIVATE _GLIBCXX_ASSERTIONS AEGIS_TESTING)
+target_link_libraries(test_database_worker PRIVATE
+    nlohmann_json::nlohmann_json
+    Threads::Threads
+    PkgConfig::SQLITE3)
+add_test(NAME database_worker COMMAND test_database_worker $<TARGET_FILE:aegis_db_worker>)
+set_tests_properties(database_worker PROPERTIES TIMEOUT 60)
+
 # Tool authorization and descriptor-based filesystem capabilities.
 aegis_m4_test(tool_authorizer test_tool_authorizer 120
     tests/test_tool_authorizer.cpp
     src/tool_authorizer.cpp
+    src/database_digest.cpp
     src/read_capability.cpp
     src/read_executor.cpp
-    src/filesystem.cpp)
+    src/filesystem.cpp
+    src/limits.cpp)
 target_include_directories(test_tool_authorizer PRIVATE src)
+target_compile_definitions(test_tool_authorizer PRIVATE AEGIS_TESTING)
 
 # Bounded file-read executor (pread() on a retained ReadGrant descriptor).
 aegis_m4_test(read_executor test_read_executor 120
     tests/test_read_executor.cpp
     src/read_executor.cpp
     src/tool_authorizer.cpp
+    src/database_digest.cpp
     src/read_capability.cpp
-    src/filesystem.cpp)
+    src/filesystem.cpp
+    src/limits.cpp)
 target_include_directories(test_read_executor PRIVATE src)
+target_compile_definitions(test_read_executor PRIVATE AEGIS_TESTING)
 
 # Gateway: the sources shared by the executable and its test.
+# Note: database_engine.cpp and sqlite3 are intentionally EXCLUDED from
+# AEGIS_GATEWAY_SOURCES; only aegis_db_worker links SQLite.
 set(AEGIS_GATEWAY_SOURCES
     src/gateway.cpp
     src/request_registry.cpp
     src/tool_request.cpp
     src/tool_authorizer.cpp
+    src/database_digest.cpp
+    src/database_snapshot.cpp
+    src/database_protocol.cpp
+    src/database_worker_supervisor.cpp
     src/read_capability.cpp
     src/read_executor.cpp
     src/config.cpp
@@ -258,6 +359,7 @@ set(AEGIS_GATEWAY_SOURCES
 add_executable(aegis_gateway
     src/gateway_main.cpp
     src/isolated_read_executor.cpp
+    src/shell_executor.cpp
     src/namespaces.cpp
     src/limits.cpp
     ${AEGIS_GATEWAY_SOURCES})
@@ -269,15 +371,88 @@ target_link_libraries(aegis_gateway PRIVATE
     Threads::Threads
     PkgConfig::SECCOMP)
 
+# Test-only helper executable for shell_executor (no SQLite, not installed).
+add_executable(test_shell_helper tests/test_shell_helper.cpp)
+target_compile_options(test_shell_helper PRIVATE -Wall -Wextra -Wpedantic)
+
+# Isolated shell.run executor tests (no SQLite, no sanitizer because of seccomp).
+add_executable(test_shell_executor
+    tests/test_shell_executor.cpp
+    src/shell_executor.cpp
+    src/tool_authorizer.cpp
+    src/database_digest.cpp
+    src/read_capability.cpp
+    src/read_executor.cpp
+    src/filesystem.cpp
+    src/namespaces.cpp
+    src/limits.cpp)
+target_include_directories(test_shell_executor PRIVATE include src tests)
+target_compile_options(test_shell_executor PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_definitions(test_shell_executor PRIVATE _GLIBCXX_ASSERTIONS AEGIS_TESTING)
+target_link_libraries(test_shell_executor PRIVATE
+    nlohmann_json::nlohmann_json
+    Threads::Threads
+    PkgConfig::SECCOMP)
+add_test(NAME shell_executor COMMAND test_shell_executor $<TARGET_FILE:test_shell_helper>)
+set_tests_properties(shell_executor PROPERTIES TIMEOUT 60)
+
 # Gateway dispatch, audit ordering and duplicate protection, with injected executors.
 aegis_m4_test(gateway test_gateway 90
     tests/test_gateway.cpp
+    src/namespaces.cpp
+    src/limits.cpp
     ${AEGIS_GATEWAY_SOURCES})
 target_include_directories(test_gateway PRIVATE src)
 
 add_test(NAME gateway_cli COMMAND ${Python3_EXECUTABLE}
          ${CMAKE_CURRENT_SOURCE_DIR}/tests/gateway_cli.py $<TARGET_FILE:aegis_gateway>)
 set_tests_properties(gateway_cli PROPERTIES TIMEOUT 90)
+
+add_test(NAME gateway_fs COMMAND ${Python3_EXECUTABLE}
+         ${CMAKE_CURRENT_SOURCE_DIR}/tests/gateway_fs.py
+         $<TARGET_FILE:aegis_gateway> $<TARGET_FILE:deny_features>)
+set_tests_properties(gateway_fs PROPERTIES TIMEOUT 90)
+
+add_test(NAME gateway_db COMMAND ${Python3_EXECUTABLE}
+         ${CMAKE_CURRENT_SOURCE_DIR}/tests/gateway_db.py
+         $<TARGET_FILE:aegis_gateway> $<TARGET_FILE:aegis_db_worker>)
+set_tests_properties(gateway_db PROPERTIES TIMEOUT 90)
+
+add_test(NAME gateway_shell COMMAND ${Python3_EXECUTABLE}
+         ${CMAKE_CURRENT_SOURCE_DIR}/tests/gateway_shell.py
+         $<TARGET_FILE:aegis_gateway>)
+set_tests_properties(gateway_shell PROPERTIES TIMEOUT 90)
+
+# Malformed directory records and worker responses.
+aegis_m4_test(tool_payloads test_tool_payloads 60
+    tests/test_tool_payloads.cpp
+    src/isolated_read_executor.cpp src/namespaces.cpp src/limits.cpp
+    ${AEGIS_GATEWAY_SOURCES})
+target_include_directories(test_tool_payloads PRIVATE src)
+target_compile_definitions(test_tool_payloads PRIVATE AEGIS_TESTING)
+target_link_libraries(test_tool_payloads PRIVATE PkgConfig::SECCOMP)
+
+# Per-tool worker profiles and time bounds, using the real isolated worker.
+# Not an aegis_m4_test: sanitizer runtimes need syscalls the worker refuses.
+add_executable(test_tool_sandbox tests/test_tool_sandbox.cpp
+    src/isolated_read_executor.cpp src/namespaces.cpp src/limits.cpp
+    ${AEGIS_GATEWAY_SOURCES})
+target_include_directories(test_tool_sandbox PRIVATE include src tests)
+target_compile_options(test_tool_sandbox PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_definitions(test_tool_sandbox PRIVATE AEGIS_TESTING)
+target_link_libraries(test_tool_sandbox PRIVATE
+    nlohmann_json::nlohmann_json Threads::Threads PkgConfig::SECCOMP)
+add_test(NAME tool_sandbox COMMAND test_tool_sandbox)
+set_tests_properties(tool_sandbox PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 60)
+# The skip rule itself: a missing feature skips (3); broken enforcement fails (1).
+add_test(NAME tool_sandbox_skips_unsupported
+         COMMAND sh -c "\"$@\"; test $? -eq 3" sh
+                 $<TARGET_FILE:deny_features> netns $<TARGET_FILE:test_tool_sandbox>)
+add_test(NAME tool_sandbox_fails_broken_seccomp
+         COMMAND sh -c "\"$@\"; test $? -eq 1" sh
+                 $<TARGET_FILE:deny_features> seccomp-fake $<TARGET_FILE:test_tool_sandbox>)
+set_tests_properties(tool_sandbox_skips_unsupported tool_sandbox_fails_broken_seccomp
+                     PROPERTIES TIMEOUT 60)
 
 # Kernel-level RESOLVE_NO_XDEV bind-mount boundary test.
 aegis_m4_test(mount_boundary test_mount_boundary 30
